@@ -7,6 +7,20 @@ license = "MIT"
 repository = "https://github.com/savoy9/xmla-rs"
 publish = false
 
+[dependencies]
+base64 = "0.23"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+quick-xml = "0.43"
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+ureq = { version = "3", features = ["platform-verifier"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+  "Win32_Security_Authentication_Identity",
+  "Win32_Security_Credentials",
+] }
+
 [lints.rust]
 # Denied rather than forbidden so that the Windows sign-in module can opt in.
 unsafe_code = "deny"
