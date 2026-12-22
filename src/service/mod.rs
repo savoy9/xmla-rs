@@ -3,7 +3,11 @@
 mod http;
 mod resolve;
 
-use crate::{AccessToken, ConnectOptions, Error, Result};
+use crate::{
+    AccessToken, ConnectOptions, Error, Result, TokenSource,
+    retry::{Repeat, Retrier},
+};
+use std::{sync::Arc, time::Duration};
 
 const PREFIX: &str = "powerbi://api.powerbi.com/v1.0/myorg/";
 
@@ -11,16 +15,36 @@ const PREFIX: &str = "powerbi://api.powerbi.com/v1.0/myorg/";
 pub(crate) fn route(
     address: &str,
     model: &str,
-    token: &AccessToken,
+    tokens: Box<dyn TokenSource>,
     options: &ConnectOptions,
+    retrier: &Arc<Retrier>,
 ) -> Result<http::HttpRoute> {
     let workspace = workspace_name(address)?;
     if model.trim().is_empty() {
         return Err(Error::InvalidInput("the model name is empty".into()));
     }
-    let agent = http::agent(options);
-    let endpoint = resolve::resolve(&http::UreqRest(&agent), &workspace, model, token)?;
-    Ok(http::HttpRoute::new(agent, endpoint))
+    let limit = options.network_timeout();
+    let rest_agent = http::agent(limit.min(Duration::from_secs(60)));
+    let rest = http::UreqRest::new(&rest_agent, retrier, Repeat::Always);
+    let (endpoint, credential) = resolve::resolve(&rest, &workspace, model, &ask(&*tokens)?)?;
+
+    let request = endpoint.token_request.clone();
+    let renewing = retrier.clone();
+    let renew = move |repeat| {
+        let rest = http::UreqRest::new(&rest_agent, &renewing, repeat);
+        resolve::capacity_token(&rest, &ask(&*tokens)?, &request)
+    };
+    Ok(http::HttpRoute::new(
+        http::agent(limit),
+        endpoint,
+        credential,
+        Box::new(renew),
+        retrier.clone(),
+    ))
+}
+
+fn ask(tokens: &dyn TokenSource) -> Result<AccessToken> {
+    tokens.token().map_err(Error::Token)
 }
 
 fn workspace_name(address: &str) -> Result<String> {

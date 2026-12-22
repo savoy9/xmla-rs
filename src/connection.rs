@@ -1,14 +1,13 @@
 //! Connections, queries and cancelling.
 
 use crate::{
-    AccessToken, ConnectOptions, Error, QueryResult, Result, Rowset, service,
+    ConnectOptions, Error, QueryResult, Result, Rowset, TokenSource,
+    retry::{Repeat, Retrier},
+    service,
     soap::{Context, Session},
     transport::{Route, Transport, exchange},
 };
 use std::sync::Arc;
-
-/// The engine's way of saying that the session just ended, sent in reply to a request to end it.
-const SESSION_ENDED: u32 = 0xc10c_000a;
 
 /// A session with an engine.
 ///
@@ -25,14 +24,19 @@ impl Connection {
     ///
     /// `workspace` is the address Power BI shows in a workspace's settings, such as
     /// `powerbi://api.powerbi.com/v1.0/myorg/My workspace`. The token's own tenant is used.
+    ///
+    /// `tokens` is asked for a new token whenever the last one is about to expire, so the
+    /// connection can outlive it. An [`AccessToken`](crate::AccessToken) works too if the
+    /// connection won't live that long.
     pub fn service(
         workspace: &str,
         model: &str,
-        token: AccessToken,
+        tokens: impl TokenSource + 'static,
         options: &ConnectOptions,
     ) -> Result<Self> {
-        let route = service::route(workspace, model, &token, options)?;
-        Self::open(Arc::new(route), Some(model.to_owned()), options)
+        let retrier = Retrier::new(options);
+        let route = service::route(workspace, model, Box::new(tokens), options, &retrier)?;
+        Self::open(Arc::new(route), Some(model.to_owned()), options, retrier)
     }
 
     /// Connects to a local Power BI Desktop as the current Windows user.
@@ -44,6 +48,7 @@ impl Connection {
             Arc::new(crate::desktop::route(port, options)),
             None,
             options,
+            Retrier::new(options),
         )
     }
 
@@ -51,13 +56,19 @@ impl Connection {
         route: Arc<dyn Route>,
         catalog: Option<String>,
         options: &ConnectOptions,
+        retrier: Arc<Retrier>,
     ) -> Result<Self> {
         let context = Context {
             catalog,
             options: options.clone(),
         };
         let mut transport = route.open()?;
-        let reply = exchange(&mut *transport, &context.statement(Session::Begin, ""))?;
+        // Starting a session twice leaves one that nobody uses, which the engine expires.
+        let reply = exchange(
+            &mut *transport,
+            &context.statement(Session::Begin, ""),
+            retrier.start(Repeat::Always),
+        )?;
         let session = reply
             .session_id
             .ok_or_else(|| Error::Protocol("the engine did not start a session".into()))?;
@@ -65,6 +76,7 @@ impl Connection {
             route,
             context: context.clone(),
             session: session.into(),
+            retrier,
         };
         Ok(Self {
             transport,
@@ -83,7 +95,12 @@ impl Connection {
         let request = self
             .context
             .statement(Session::Use(&self.canceller.session), dax);
-        let reply = exchange(&mut *self.transport, &request)?;
+        let repeat = match self.context.options.repeat_queries {
+            true => Repeat::Always,
+            false => Repeat::IfNotRun,
+        };
+        let attempts = self.canceller.retrier.start(repeat);
+        let reply = exchange(&mut *self.transport, &request, attempts)?;
         Ok(QueryResult {
             rowsets: reply.rowsets,
             warnings: reply.warnings,
@@ -95,7 +112,8 @@ impl Connection {
         let request = self
             .context
             .discover(Session::Use(&self.canceller.session), request)?;
-        let mut rowsets = exchange(&mut *self.transport, &request)?.rowsets;
+        let attempts = self.canceller.retrier.start(Repeat::Always);
+        let mut rowsets = exchange(&mut *self.transport, &request, attempts)?.rowsets;
         match (rowsets.pop(), rowsets.is_empty()) {
             (Some(rowset), true) => Ok(rowset),
             _ => Err(Error::Protocol(
@@ -114,10 +132,10 @@ impl Connection {
         let request = self
             .context
             .statement(Session::End(&self.canceller.session), "");
-        match exchange(&mut *self.transport, &request) {
-            Err(Error::Server(e)) if e.messages.iter().any(|m| m.code == Some(SESSION_ENDED)) => {
-                Ok(())
-            }
+        let attempts = self.canceller.retrier.start(Repeat::Never);
+        match exchange(&mut *self.transport, &request, attempts) {
+            // This is also how the engine confirms that the session ended.
+            Err(Error::Server(e)) if e.is_session_lost() => Ok(()),
             other => other.map(|_| ()),
         }
     }
@@ -129,6 +147,7 @@ pub struct Canceller {
     route: Arc<dyn Route>,
     context: Context,
     session: Arc<str>,
+    retrier: Arc<Retrier>,
 }
 
 impl Canceller {
@@ -138,9 +157,14 @@ impl Canceller {
     /// [`is_cancelled`](crate::ServerError::is_cancelled) is true, and the connection stays usable.
     /// The request can still finish first, and nothing happens if none is running. A request that
     /// starts later is not affected.
+    ///
+    /// A call that is waiting to be retried isn't sent again. It returns the error it was going to
+    /// retry. The cancel itself is never retried, because a late one could stop the next request.
     pub fn cancel(&self) -> Result<()> {
+        self.retrier.cancel();
         let mut transport = self.route.open()?;
-        exchange(&mut *transport, &self.context.cancel(&self.session)).map(|_| ())
+        let request = self.context.cancel(&self.session);
+        exchange(&mut *transport, &request, self.retrier.start(Repeat::Never)).map(|_| ())
     }
 }
 

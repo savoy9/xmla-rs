@@ -8,7 +8,7 @@ use crate::{
     ConnectOptions, Encoding, Error, Result,
     reply::{Reply, find_text},
     soap::Request,
-    transport::{RawReply, Route, Transport},
+    transport::{Route, Transport},
     xpress::XpressReader,
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
@@ -135,7 +135,7 @@ impl<S: Read + Write, C: Security> TcpTransport<S, C> {
 }
 
 impl<S: Read + Write + Send, C: Security> Transport for TcpTransport<S, C> {
-    fn send(&mut self, request: &Request) -> Result<RawReply<'_>> {
+    fn send(&mut self, request: &Request) -> Result<()> {
         let options = match request.encoding {
             Encoding::Plain => dime::NEGOTIATED,
             Encoding::Xpress => dime::NEGOTIATED | dime::XPRESS_REPLY,
@@ -152,7 +152,10 @@ impl<S: Read + Write + Send, C: Security> Transport for TcpTransport<S, C> {
             sealed.extend(data);
             sealed.extend(token);
         }
-        self.write(&dime::frame(options, &sealed)?)?;
+        self.write(&dime::frame(options, &sealed)?)
+    }
+
+    fn reply(&mut self) -> Result<Box<dyn Read + '_>> {
         let message = MessageReader::new(&mut self.stream, &mut self.is_ready)?;
         let is_compressed = message.kind().contains("xpress");
         let body = Decrypt {
@@ -161,12 +164,11 @@ impl<S: Read + Write + Send, C: Security> Transport for TcpTransport<S, C> {
             data: vec![],
             pos: 0,
         };
-        let body: Box<dyn Read> = if is_compressed {
+        Ok(if is_compressed {
             Box::new(XpressReader::new(body))
         } else {
             Box::new(body)
-        };
-        Ok(RawReply { status: None, body })
+        })
     }
 }
 
@@ -208,8 +210,8 @@ mod tests {
     use super::*;
     use crate::{
         Value,
+        reply::Reply,
         soap::{Context, Session},
-        transport::exchange,
     };
     use std::{
         collections::VecDeque,
@@ -325,6 +327,11 @@ mod tests {
         context.statement(Session::Use("S"), text)
     }
 
+    fn exchange(transport: &mut dyn Transport, text: &str) -> Result<Reply> {
+        transport.send(&request(text))?;
+        Reply::read(transport.reply()?)
+    }
+
     const REPLY: &str = "<Envelope><Body><root><schema><complexType name=\"row\"><element \
         name=\"n\" type=\"long\"/></complexType></schema><row><n>1</n></row><row><n>2</n></row>\
         </root></Body></Envelope>";
@@ -339,7 +346,7 @@ mod tests {
         ];
         let (mut transport, sent) = sign_in(replies, true).unwrap();
         for text in ["x".repeat(2 * BLOCK), "short".into()] {
-            let reply = exchange(&mut transport, &request(&text)).unwrap();
+            let reply = exchange(&mut transport, &text).unwrap();
             assert_eq!(
                 reply.rowsets[0].rows,
                 [[Value::Integer(1)], [Value::Integer(2)]]
@@ -376,7 +383,8 @@ mod tests {
             sealed(REPLY, 40),
         ];
         let (mut transport, _) = sign_in(replies, true).unwrap();
-        let RawReply { mut body, .. } = transport.send(&request("first")).unwrap();
+        transport.send(&request("first")).unwrap();
+        let mut body = transport.reply().unwrap();
         body.read_exact(&mut [0; 100]).unwrap();
         drop(body);
         assert!(matches!(
@@ -392,7 +400,7 @@ mod tests {
         damaged[tag] ^= 1;
         let replies = vec![handshake("challenge"), handshake(""), damaged];
         let (mut transport, _) = sign_in(replies, true).unwrap();
-        let result = exchange(&mut transport, &request("q"));
+        let result = exchange(&mut transport, "q");
         assert!(matches!(result, Err(Error::Protocol(why)) if why == "bad tag"));
     }
 

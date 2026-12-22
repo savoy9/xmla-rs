@@ -8,10 +8,15 @@ use quick_xml::{
     Reader, Writer, XmlVersion,
     events::{BytesEnd, BytesStart, Event},
 };
-use std::io::{BufReader, Read};
+use std::{
+    io::{BufReader, Read},
+    sync::Arc,
+};
 
 /// Tags the engine puts around model names and customer content in messages.
-const PRIVACY_TAGS: [&str; 6] = ["<ccon>", "</ccon>", "<oii>", "</oii>", "<pii>", "</pii>"];
+const PRIVACY_TAGS: [&str; 8] = [
+    "<ccon>", "</ccon>", "<oii>", "</oii>", "<pii>", "</pii>", "<eupi>", "</eupi>",
+];
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum ReplyEvent {
@@ -244,14 +249,11 @@ impl<R: Read> Xml<R> {
         self.reader
             .read_event_into(&mut self.buf)
             .map_err(|e| match e {
-                // The reader shares I/O errors behind an `Arc`; ours are only reachable by reference.
-                quick_xml::Error::Io(e) => {
-                    match e.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
-                        Some(Error::Protocol(why)) => Error::Protocol(why.clone()),
-                        Some(Error::SignIn(why)) => Error::SignIn(why.clone()),
-                        _ => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
-                    }
-                }
+                // The transport's own errors come through here. The reader keeps no other reference.
+                quick_xml::Error::Io(e) => match Arc::try_unwrap(e) {
+                    Ok(e) => e.into(),
+                    Err(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
+                },
                 // Its other messages can quote the document, which may hold business data.
                 _ => protocol("the reply is not well-formed XML"),
             })

@@ -47,6 +47,12 @@ Each block states why it is sound.
 
 - An XMLA error arrives with HTTP 200. Read the body to know whether a request
   worked.
+- A capacity token that is refused gives HTTP 401, so the request did not run. A bad
+  Entra token gives HTTP 403 on the workspace list.
+- A capacity token expires with the Entra token it came from. A new one works in the
+  same session.
+- A dropped connection doesn't end the session, and says nothing about whether the
+  request ran. Only requests that change nothing are repeated.
 - A blank is a missing element. An empty string is an empty element.
 - When a later `EVALUATE` fails, the results before it are still in the reply.
 - A local connection that failed in the middle of a reply can't be reused, because
@@ -68,6 +74,9 @@ cargo test --test live -- --ignored desktop --test-threads=1 --nocapture
 $env:XMLA_RS_TEST_WORKSPACE = "powerbi://api.powerbi.com/v1.0/myorg/My workspace"
 $env:XMLA_RS_TEST_MODEL = "My model"
 cargo test --test live -- --ignored service --test-threads=1 --nocapture
+
+# Runs until after the current `az` token expires, which can take 90 minutes.
+cargo test --test live -- --ignored outlives --nocapture
 ```
 
 The Desktop comparison needs a report with at least one table. The output can name
