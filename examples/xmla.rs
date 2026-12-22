@@ -1,0 +1,127 @@
+//! Runs a query or a Discover request and prints the result.
+//!
+//! ```text
+//! xmla desktops
+//! xmla desktop <port> query "EVALUATE ROW(\"x\", 1)"
+//! xmla service <workspace address> <model> discover TMSCHEMA_TABLES Name=Sales
+//! ```
+//!
+//! The service target gets its token from the Azure CLI, so run `az login` first. Set `XMLA_PLAIN`
+//! to ask for uncompressed replies.
+
+use std::{env, error::Error, process::Command};
+use xmla_rs::{AccessToken, ConnectOptions, Connection, DiscoverRequest, Encoding, Rowset, Value};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const USAGE: &str = "usage: xmla desktops
+       xmla desktop <port> <request>
+       xmla service <workspace address> <model> <request>
+request: query <dax>
+         discover <rowset> [<restriction>=<value>]...";
+
+fn main() -> Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut options = ConnectOptions::default().application_name("xmla-rs example");
+    if env::var_os("XMLA_PLAIN").is_some() {
+        options = options.encoding(Encoding::Plain);
+    }
+    match args.as_slice() {
+        ["desktops"] => list_desktops(),
+        ["desktop", port, request @ ..] => run(connect_desktop(port, &options)?, request),
+        ["service", workspace, model, request @ ..] => run(
+            Connection::service(workspace, model, az_token()?, &options)?,
+            request,
+        ),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn run(mut connection: Connection, request: &[&str]) -> Result<()> {
+    match request {
+        ["query", dax] => {
+            for rowset in connection.query(dax)?.rowsets {
+                print(&rowset);
+            }
+        }
+        ["discover", rowset, restrictions @ ..] => {
+            let mut request = DiscoverRequest::new(*rowset);
+            for restriction in restrictions {
+                let (name, value) = restriction.split_once('=').ok_or(USAGE)?;
+                request = request.restrict(name, value);
+            }
+            print(&connection.discover(&request)?);
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(connection.close()?)
+}
+
+fn print(rowset: &Rowset) {
+    let names: Vec<_> = rowset.columns.iter().map(|c| c.name.as_str()).collect();
+    println!("{}", names.join("\t"));
+    for row in &rowset.rows {
+        let cells: Vec<_> = row.iter().map(show).collect();
+        println!("{}", cells.join("\t"));
+    }
+    println!();
+}
+
+fn show(value: &Value) -> String {
+    match value {
+        Value::Blank => String::new(),
+        Value::Text(s) | Value::Xml(s) => s.escape_debug().to_string(),
+        Value::Integer(n) => n.to_string(),
+        Value::Double(n) => n.to_string(),
+        Value::Decimal(n) => n.to_string(),
+        Value::DateTime(d) => d.to_string(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Binary(b) => format!("{} bytes", b.len()),
+        Value::Table(t) => format!("{} rows", t.rows.len()),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Reads a token from the Azure CLI, which keeps it out of the command line and off the disk.
+fn az_token() -> Result<AccessToken> {
+    const ARGS: [&str; 8] = [
+        "account",
+        "get-access-token",
+        "--resource",
+        "https://analysis.windows.net/powerbi/api",
+        "--query",
+        "accessToken",
+        "--output",
+        "tsv",
+    ];
+    let program = if cfg!(windows) { "az.cmd" } else { "az" };
+    let output = Command::new(program).args(ARGS).output()?;
+    if !output.status.success() {
+        return Err("the Azure CLI gave no token; run `az login`".into());
+    }
+    Ok(AccessToken::new(String::from_utf8(output.stdout)?.trim()))
+}
+
+#[cfg(windows)]
+fn list_desktops() -> Result<()> {
+    for desktop in xmla_rs::find_desktop_instances()? {
+        println!("{}\t{}", desktop.port, desktop.workspace.display());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn connect_desktop(port: &str, options: &ConnectOptions) -> Result<Connection> {
+    Ok(Connection::desktop(port.parse()?, options)?)
+}
+
+#[cfg(not(windows))]
+fn list_desktops() -> Result<()> {
+    Err("Power BI Desktop runs only on Windows".into())
+}
+
+#[cfg(not(windows))]
+fn connect_desktop(_: &str, _: &ConnectOptions) -> Result<Connection> {
+    Err("Power BI Desktop runs only on Windows".into())
+}

@@ -1,0 +1,40 @@
+//! Results as callers see them.
+
+use crate::{ColumnType, ServerMessage, Value};
+
+/// A column of a [`Rowset`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Column {
+    /// The engine's name for the column, such as `Sales[Amount]` or `[Total]`.
+    pub name: String,
+    /// The declared type.
+    pub data_type: ColumnType,
+}
+
+/// A table of typed values. Every row has one value per column, in column order.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Rowset {
+    /// The columns, present even when there are no rows.
+    pub columns: Vec<Column>,
+    /// The rows.
+    pub rows: Vec<Vec<Value>>,
+}
+
+impl Rowset {
+    /// Finds a column by its exact name.
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.name == name)
+    }
+}
+
+/// Everything a successful query returned.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct QueryResult {
+    /// One rowset per `EVALUATE`, in order.
+    pub rowsets: Vec<Rowset>,
+    /// Warnings the engine sent with the results.
+    pub warnings: Vec<ServerMessage>,
+}

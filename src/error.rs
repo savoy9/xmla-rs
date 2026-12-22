@@ -1,0 +1,184 @@
+//! Errors.
+
+use crate::Rowset;
+use std::{fmt, io};
+
+/// Shorthand for a result with this crate's [`enum@Error`].
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why a call failed. No variant contains a token or a reply body.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The engine ran the request and reported a failure.
+    Server(ServerError),
+    /// An argument is not usable, such as a malformed workspace address.
+    InvalidInput(String),
+    /// The token's user cannot see a workspace with this name.
+    WorkspaceNotFound(String),
+    /// The workspace has no capacity that offers XMLA.
+    NoCapacity(String),
+    /// A service call was refused. Status 401 usually means the token has expired.
+    Http {
+        /// The call that failed.
+        step: &'static str,
+        /// The HTTP status code.
+        status: u16,
+    },
+    /// The network failed while talking to the service.
+    Network {
+        /// The call that failed.
+        step: &'static str,
+        /// What went wrong.
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// Reading or writing failed.
+    Io(io::Error),
+    /// Windows or the local engine refused the sign-in.
+    SignIn(String),
+    /// A reply named a host outside Microsoft's Power BI domains, so nothing was sent to it.
+    UntrustedHost(String),
+    /// The reply is not what the protocol describes.
+    Protocol(String),
+    /// An earlier failure left the local connection in an unknown state. Open a new one.
+    ConnectionUnusable,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Server(e) => e.fmt(f),
+            Self::InvalidInput(why) => f.write_str(why),
+            Self::WorkspaceNotFound(name) => write!(f, "workspace {name:?} was not found"),
+            Self::NoCapacity(name) => {
+                write!(
+                    f,
+                    "workspace {name:?} is not on a capacity that offers XMLA"
+                )
+            }
+            Self::Http { step, status } => write!(f, "{step}: HTTP {status}"),
+            Self::Network { step, source } => write!(f, "{step}: {source}"),
+            Self::Io(e) => e.fmt(f),
+            Self::SignIn(why) => write!(f, "sign-in failed: {why}"),
+            Self::UntrustedHost(host) => write!(f, "refused to contact untrusted host {host:?}"),
+            Self::Protocol(why) => write!(f, "unexpected reply: {why}"),
+            Self::ConnectionUnusable => {
+                f.write_str("the connection failed earlier and cannot be reused")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Network { source, .. } => Some(source.as_ref()),
+            Self::Io(e) => e.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    /// Unwraps this crate's own errors, which readers have to pass through `io::Error`.
+    fn from(e: io::Error) -> Self {
+        e.downcast::<Error>().unwrap_or_else(Self::Io)
+    }
+}
+
+impl From<Error> for io::Error {
+    fn from(e: Error) -> Self {
+        io::Error::other(e)
+    }
+}
+
+/// A failure reported by the engine.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ServerError {
+    /// What the engine said, warnings included. There is always at least one error.
+    pub messages: Vec<ServerMessage>,
+    /// Results that were complete before the failure. The `EVALUATE` that failed is the one at
+    /// index `completed.len()`; any rows it had already returned are dropped.
+    pub completed: Vec<Rowset>,
+}
+
+impl ServerError {
+    /// The message that best explains the failure.
+    pub fn primary(&self) -> Option<&ServerMessage> {
+        let errors = || {
+            self.messages
+                .iter()
+                .filter(|m| m.severity == Severity::Error)
+        };
+        errors().find(|m| m.is_primary).or_else(|| errors().next())
+    }
+
+    /// Whether the request stopped because it was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.messages.iter().any(|m| m.code == Some(CANCELLED))
+    }
+}
+
+/// "The operation was cancelled by the user."
+const CANCELLED: u32 = 0xc11c_000a;
+
+impl fmt::Display for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.primary() {
+            Some(m) => m.fmt(f),
+            None => f.write_str("the engine reported a failure without a message"),
+        }
+    }
+}
+
+impl std::error::Error for ServerError {}
+
+/// Whether a [`ServerMessage`] stopped the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    /// The request failed.
+    Error,
+    /// The request went on.
+    Warning,
+}
+
+/// An error or warning from the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ServerMessage {
+    /// Whether the request failed because of it.
+    pub severity: Severity,
+    /// The engine's error code, usually written in hexadecimal.
+    pub code: Option<u32>,
+    /// The message, without the tags the engine puts around names from the model.
+    pub text: String,
+    /// Where in the query text the problem is.
+    pub location: Option<Location>,
+    /// Whether the engine marked this as the main message.
+    pub is_primary: bool,
+}
+
+impl fmt::Display for ServerMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)?;
+        match self.code {
+            Some(code) => write!(f, " ({code:#010x})"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A span of query text. Lines and columns start at 1 and both ends are included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Location {
+    /// Line of the first character.
+    pub start_line: u32,
+    /// Column of the first character.
+    pub start_column: u32,
+    /// Line of the last character.
+    pub end_line: u32,
+    /// Column of the last character.
+    pub end_column: u32,
+}

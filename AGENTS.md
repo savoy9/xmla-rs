@@ -1,5 +1,16 @@
 # Working on xmla-rs
 
+## Landing work
+
+While the project is alpha, pull requests merge without human review:
+
+1. Check every commit on the branch for tenant data (see [Data](#data)). A squash
+   merge does not remove it from the pushed branch.
+2. Push the branch and open a ready pull request.
+3. Wait for CI and read the result. GitHub does not enforce it on this repo, so
+   nothing else stops a broken merge.
+4. Squash-merge once CI passes.
+
 ## Boundary
 
 The driver returns rows, rowsets and events. Code that needs to know what a DAX
@@ -38,3 +49,26 @@ Each block states why it is sound.
   worked.
 - A blank is a missing element. An empty string is an empty element.
 - When a later `EVALUATE` fails, the results before it are still in the reply.
+- A local connection that failed in the middle of a reply can't be reused, because
+  the rest of that reply is still on its way. The transport refuses it.
+- `MDSCHEMA_MEMBERS` without a restriction returns every distinct value of every
+  column. That is customer data, and gigabytes of it on a large model.
+
+## Live tests
+
+`tests/live.rs` compares the driver with ADOMD.NET, cancels a query, and reads
+every rowset the engine offers. Run it after changing a transport, the reply
+parser or endpoint resolution. It needs the .NET 9 SDK, and `az login` for the
+service. The tests only read, and no query touches the model's data.
+
+```powershell
+$env:XMLA_RS_TEST_DESKTOP_PORT = "12345"   # cargo run --example xmla -- desktops
+cargo test --test live -- --ignored desktop --test-threads=1 --nocapture
+
+$env:XMLA_RS_TEST_WORKSPACE = "powerbi://api.powerbi.com/v1.0/myorg/My workspace"
+$env:XMLA_RS_TEST_MODEL = "My model"
+cargo test --test live -- --ignored service --test-threads=1 --nocapture
+```
+
+The Desktop comparison needs a report with at least one table. The output can name
+objects in the target, so keep it out of issues and pull requests.
