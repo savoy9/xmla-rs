@@ -19,6 +19,7 @@ use std::{
 use xmla_rs::{
     AccessToken, ColumnType, ConnectOptions, Connection, DiscoverRequest, Encoding, Error,
     ResultEvent, Rowset, Value,
+    tmschema::{self, MetadataRow},
 };
 
 const QUERIES: [&str; 10] = [
@@ -458,6 +459,57 @@ fn outlives_its_first_token() {
     println!("idle session: {:?}", idle.query("EVALUATE {1}").map(|_| ()));
 }
 
+/// Reads one rowset as typed rows, and compares the columns we name with the ones the engine has. A
+/// name we got wrong would otherwise look like a column without values.
+fn check_metadata<T: MetadataRow>(connection: &mut Connection, wrong: &mut Vec<String>) {
+    let name = T::ROWSET;
+    let rowset = match discover(connection, &DiscoverRequest::new(name)) {
+        Ok((rowset, _)) => rowset,
+        Err(Error::Server(e)) if e.is_unavailable() => {
+            return println!("{name} is not available on this model, so it was NOT CHECKED");
+        }
+        Err(e) => return wrong.push(format!("{name}: {e}")),
+    };
+    let theirs: Vec<_> = rowset.columns.iter().map(|c| c.name.clone()).collect();
+    for column in T::COLUMNS {
+        if !theirs.iter().any(|c| c == column) {
+            wrong.push(format!("{name} has no {column}"));
+        }
+    }
+    for column in &theirs {
+        if !T::COLUMNS.contains(&column.as_str()) {
+            println!("{name} also has {column}");
+        }
+    }
+    let count = rowset.rows.len();
+    match T::from_rowset(rowset) {
+        Ok(rows) => {
+            assert_eq!(rows.len(), count);
+            println!("{name}: {count} rows");
+        }
+        Err(e) => wrong.push(e.to_string()),
+    }
+}
+
+fn metadata(target: &Target) {
+    let mut connection = target.connect(Encoding::Xpress);
+    let mut wrong = Vec::new();
+    macro_rules! check {
+        ($($row:ident)*) => {
+            $(check_metadata::<tmschema::$row>(&mut connection, &mut wrong);)*
+        };
+    }
+    check! {
+        Model Table Column Measure Relationship Partition Hierarchy Level CalculationGroup
+        CalculationItem CalculationExpression FormatStringDefinition DetailRowsDefinition Function
+        Calendar CalendarColumnGroup CalendarColumnReference Role TablePermission ColumnPermission
+        NamedExpression Kpi Variation AlternateOf RelatedColumnDetails GroupByColumn Annotation
+        ExtendedProperty
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    connection.close().unwrap();
+}
+
 /// Reads every rowset the engine lists, up to the row limit. The engine may refuse one, but the driver must be able to
 /// read whatever it returns.
 fn discover_everything(target: &Target) {
@@ -520,6 +572,12 @@ fn service_stream() {
 
 #[test]
 #[ignore = "needs a Power BI workspace"]
+fn service_metadata() {
+    metadata(&Target::service());
+}
+
+#[test]
+#[ignore = "needs a Power BI workspace"]
 fn service_discover_everything() {
     discover_everything(&Target::service());
 }
@@ -540,6 +598,12 @@ fn desktop_cancel() {
 #[ignore = "needs a running Power BI Desktop"]
 fn desktop_stream() {
     stream(&Target::desktop());
+}
+
+#[test]
+#[ignore = "needs a running Power BI Desktop"]
+fn desktop_metadata() {
+    metadata(&Target::desktop());
 }
 
 #[test]

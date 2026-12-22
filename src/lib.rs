@@ -30,6 +30,7 @@ mod rowset;
 mod service;
 mod soap;
 mod stream;
+pub mod tmschema;
 mod token;
 mod transport;
 mod value;

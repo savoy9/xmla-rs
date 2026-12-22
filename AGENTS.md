@@ -59,14 +59,22 @@ Each block states why it is sound.
   rest of that reply is still on its way. The driver opens another one in the same
   session.
 - On Desktop the engine's timeout keeps running while a slow caller reads a stream.
+- `TMSCHEMA` readers find columns by name, and a missing one reads as `None`. So a
+  misspelled name fails silently offline. Run the live `metadata` tests after changing
+  one.
+- The readers for functions and calendars have never read a real row, because no test
+  model had the compatibility level they need. The function columns come from
+  Microsoft's specification. The calendar columns are a guess from the restrictions the
+  engine lists.
 - `MDSCHEMA_MEMBERS` without a restriction returns every distinct value of every
   column. That is customer data, and gigabytes of it on a large model.
 
 ## Live tests
 
 `tests/live.rs` compares the driver with ADOMD.NET, cancels a query, streams a
-large result, and reads every rowset the engine offers. Run it after changing a transport, the reply
-parser or endpoint resolution. It needs the .NET 9 SDK, and `az login` for the
+large result, checks the metadata readers, and reads every rowset the engine offers.
+Run it after changing a transport, the reply parser, a metadata reader or endpoint
+resolution. It needs the .NET 9 SDK, and `az login` for the
 service. The tests only read, no query touches the model's data, and every Discover
 stops at a row limit. Keep it that way: the target can be a shared capacity.
 

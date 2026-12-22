@@ -5,6 +5,7 @@ use crate::{
     retry::{Repeat, Retrier},
     service,
     soap::{Context, Request, Session},
+    tmschema::MetadataRow,
     transport::{Route, Transport, exchange, stream},
 };
 use std::sync::Arc;
@@ -163,6 +164,27 @@ impl Connection {
             &request,
             attempts,
         )
+    }
+
+    /// Reads all rows of a [`tmschema`](crate::tmschema) rowset.
+    ///
+    /// ```no_run
+    /// use xmla_rs::tmschema::{Measure, Table};
+    ///
+    /// # fn read(mut connection: xmla_rs::Connection) -> xmla_rs::Result<()> {
+    /// let tables = connection.metadata::<Table>()?;
+    /// for measure in connection.metadata::<Measure>()? {
+    ///     let table = tables.iter().find(|t| t.id == measure.table_id);
+    ///     println!("{:?}[{}]", table.map(|t| &t.name), measure.name);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Models at a low compatibility level lack some rowsets, such as functions. That is an
+    /// [`Error::Server`] for which [`is_unavailable`](crate::ServerError::is_unavailable) is true.
+    pub fn metadata<T: MetadataRow>(&mut self) -> Result<Vec<T>> {
+        T::from_rowset(self.discover(&DiscoverRequest::new(T::ROWSET))?)
     }
 
     /// Returns a handle that can stop this connection's queries from another thread.
