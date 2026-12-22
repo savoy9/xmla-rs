@@ -14,7 +14,6 @@ pub struct Column {
 
 /// A table of typed values. Every row has one value per column, in column order.
 #[derive(Clone, Debug, Default, PartialEq)]
-#[non_exhaustive]
 pub struct Rowset {
     /// The columns, present even when there are no rows.
     pub columns: Vec<Column>,

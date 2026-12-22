@@ -59,6 +59,7 @@ impl ConnectOptions {
 
     /// Sets how long the engine may work on one request, rounded up to a whole second. The engine
     /// enforces it; the driver gives up a minute later if no reply has come.
+    /// While you read a stream, the time you take between rows can count too.
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;

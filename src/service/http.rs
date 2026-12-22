@@ -18,15 +18,26 @@ use std::{
 };
 use ureq::{
     Agent, Body,
+    config::ConfigBuilder,
     http::Response,
     tls::{RootCerts, TlsConfig},
+    typestate::AgentScope,
 };
 
 const USER_AGENT: &str = concat!("xmla-rs/", env!("CARGO_PKG_VERSION"));
 
-/// `limit` applies to the wait for a reply and to reading it.
+/// `limit` applies to the wait for a reply, and again to reading all of it.
 pub(super) fn agent(limit: Duration) -> Agent {
-    let limit = Some(limit);
+    config(limit).timeout_recv_body(Some(limit)).build().into()
+}
+
+/// `limit` applies to each wait for data. The time between them belongs to the caller, who can
+/// take as long as it likes to use the rows of a stream.
+pub(super) fn streaming_agent(limit: Duration) -> Agent {
+    config(limit).timeout_per_read(Some(limit)).build().into()
+}
+
+fn config(limit: Duration) -> ConfigBuilder<AgentScope> {
     Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
@@ -38,10 +49,7 @@ pub(super) fn agent(limit: Duration) -> Agent {
         )
         .user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(limit)
-        .timeout_recv_body(limit)
-        .build()
-        .into()
+        .timeout_recv_response(Some(limit))
 }
 
 /// Makes the JSON calls that find an endpoint and get tokens for it.
@@ -376,7 +384,7 @@ impl<R: Read> Read for NetworkReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AccessToken, ConnectOptions, Connection, DiscoverRequest, Value};
+    use crate::{AccessToken, ConnectOptions, Connection, DiscoverRequest, ResultEvent, Value};
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -396,8 +404,10 @@ mod tests {
         HangUp,
         /// Closes the connection halfway through a good reply.
         CutOff,
+        /// Sends a good reply, but waits for a signal after its first row.
+        Pause(Receiver<()>),
     }
-    use Act::{CutOff, HangUp, Reply};
+    use Act::{CutOff, HangUp, Pause, Reply};
 
     const XML: &str = "Content-Type: text/xml";
     const JSON: &str = "Content-Type: application/json";
@@ -414,6 +424,11 @@ mod tests {
             "<Envelope><Header><Session SessionId=\"S1\"/></Header><Body>{body}</Body></Envelope>"
         )
         .into_bytes()
+    }
+
+    fn after_first_row() -> usize {
+        let body = String::from_utf8(envelope(ONE)).unwrap();
+        body.find("</row>").unwrap() + "</row>".len()
     }
 
     /// A connection to a server that handles one request per connection.
@@ -444,9 +459,14 @@ mod tests {
                 for act in acts {
                     let mut stream = BufReader::new(listener.accept().unwrap().0);
                     sender.send(read_request(&mut stream)).unwrap();
+                    let mut resume = None;
                     let (status, headers, body, sent) = match act {
                         HangUp => continue,
                         CutOff => (200, XML, envelope(ONE), 150),
+                        Pause(signal) => {
+                            resume = Some(signal);
+                            (200, XML, envelope(ONE), after_first_row())
+                        }
                         Reply(status, headers, body) => (status, headers, body, usize::MAX),
                     };
                     let head = format!(
@@ -456,7 +476,11 @@ mod tests {
                     );
                     let stream = stream.get_mut();
                     stream.write_all(head.as_bytes()).unwrap();
-                    stream.write_all(&body[..sent.min(body.len())]).unwrap();
+                    let (now, later) = body.split_at(sent.min(body.len()));
+                    stream.write_all(now).unwrap();
+                    if resume.is_some_and(|signal| signal.recv().is_ok()) {
+                        stream.write_all(later).unwrap();
+                    }
                 }
             });
             let endpoint = Endpoint {
@@ -477,7 +501,7 @@ mod tests {
             });
             Self {
                 route: HttpRoute::new(
-                    agent(Duration::from_secs(60)),
+                    streaming_agent(Duration::from_secs(60)),
                     endpoint,
                     credential("old"),
                     Box::new(renew),
@@ -607,6 +631,70 @@ mod tests {
         reply.truncate(reply.len() - 20);
         let fake = Fake::new(vec![Reply(200, XML, reply)]);
         assert!(matches!(fake.connect(), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn a_slow_caller_gets_rows_before_the_reply_ends() {
+        let (resume, signal) = channel();
+        let (_stalled, never) = channel();
+        let mut fake = Fake::new(vec![xml(EMPTY), Pause(signal), Pause(never)]);
+        let limit = Duration::from_secs(1);
+        Arc::get_mut(&mut fake.route.0).unwrap().agent = streaming_agent(limit);
+        let mut connection = fake.connect().unwrap();
+        let mut stream = connection.query_stream("EVALUATE {1}").unwrap();
+        assert!(matches!(stream.next(), Some(Ok(ResultEvent::RowsetStart(c))) if c.len() == 1));
+        let row = ResultEvent::Row(vec![Value::Integer(1)]);
+        assert_eq!(stream.next().unwrap().unwrap(), row);
+        thread::sleep(limit + Duration::from_millis(300));
+        resume.send(()).unwrap();
+        assert_eq!(stream.next().unwrap().unwrap(), ResultEvent::RowsetEnd);
+        assert!(stream.next().is_none());
+        drop(stream);
+
+        // A slow server is another matter.
+        let last = connection.query_stream("EVALUATE {1}").unwrap().last();
+        let Some(Err(Error::Network { source, .. })) = last else {
+            panic!("{last:?}")
+        };
+        assert!(matches!(
+            source.downcast_ref(),
+            Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+        ));
+    }
+
+    #[test]
+    fn a_stream_is_repeated_only_before_it_starts() {
+        let options = ConnectOptions::default().repeat_queries(true);
+        let acts = vec![xml(EMPTY), HangUp, CutOff, xml(ONE)];
+        let fake = Fake::with(acts, options, |_| unreachable!());
+        let mut connection = fake.connect().unwrap();
+        let mut stream = connection.query_stream("EVALUATE {1}").unwrap();
+        assert_eq!(fake.retries().len(), 1);
+        let error = stream.find_map(Result::err).unwrap();
+        assert!(matches!(
+            error,
+            Error::Network {
+                may_have_run: true,
+                ..
+            }
+        ));
+        assert!(stream.next().is_none());
+        drop(stream);
+        assert!(fake.retries().is_empty());
+        assert!(connection.query("EVALUATE {1}").is_ok());
+    }
+
+    #[test]
+    fn a_stream_can_be_dropped_early() {
+        let (stalled, never) = channel();
+        let fake = Fake::new(vec![xml(EMPTY), Pause(never), xml(ONE)]);
+        let mut connection = fake.connect().unwrap();
+        let request = DiscoverRequest::new("X");
+        let mut stream = connection.discover_stream(&request).unwrap();
+        assert!(stream.next().unwrap().is_ok());
+        drop(stream);
+        drop(stalled);
+        assert_eq!(connection.discover(&request).unwrap().rows.len(), 1);
     }
 
     #[test]

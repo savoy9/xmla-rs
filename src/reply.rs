@@ -1,8 +1,8 @@
 //! Reads a reply envelope as a stream of events, so rows can be used before the reply ends.
 
 use crate::{
-    Column, ColumnType, Error, Location, Result, Rowset, ServerError, ServerMessage, Severity,
-    Value,
+    Column, ColumnType, Error, Location, Result, ResultEvent, ResultStream, Rowset, ServerMessage,
+    Severity, Value,
 };
 use quick_xml::{
     Reader, Writer, XmlVersion,
@@ -33,7 +33,7 @@ pub(crate) struct ReplyReader<R> {
     xml: Xml<R>,
     fields: Option<Vec<Field>>,
     rowset_failed: bool,
-    session_id: Option<String>,
+    pub(crate) session_id: Option<String>,
     fault: Option<Fault>,
     envelope: Envelope,
 }
@@ -171,39 +171,31 @@ pub(crate) struct Reply {
 impl Reply {
     /// Reads to the end of the reply. A failure reported by the engine becomes an error.
     pub(crate) fn read(input: impl Read) -> Result<Self> {
-        let mut reader = ReplyReader::new(input);
-        let (mut rowsets, mut messages) = (Vec::new(), Vec::new());
+        let mut stream = ResultStream::new(input);
+        let (mut rowsets, mut warnings) = (Vec::new(), Vec::new());
         let mut current = Rowset::default();
-        let mut failed = false;
-        while let Some(event) = reader.next()? {
+        for event in stream.by_ref() {
             match event {
-                ReplyEvent::RowsetStart(columns) => {
+                Ok(ResultEvent::RowsetStart(columns)) => {
                     current = Rowset {
                         columns,
                         rows: Vec::new(),
                     }
                 }
-                ReplyEvent::Row(row) => current.rows.push(row),
-                ReplyEvent::RowsetEnd { complete: true } => {
-                    rowsets.push(std::mem::take(&mut current));
+                Ok(ResultEvent::Row(row)) => current.rows.push(row),
+                Ok(ResultEvent::RowsetEnd) => rowsets.push(std::mem::take(&mut current)),
+                Ok(ResultEvent::Warning(m)) => warnings.push(m),
+                Err(Error::Server(mut e)) => {
+                    e.completed = rowsets;
+                    return Err(Error::Server(e));
                 }
-                ReplyEvent::RowsetEnd { complete: false } => failed = true,
-                ReplyEvent::Message(m) => {
-                    failed |= m.severity == Severity::Error;
-                    messages.push(m);
-                }
+                Err(e) => return Err(e),
             }
-        }
-        if failed {
-            return Err(Error::Server(ServerError {
-                messages,
-                completed: rowsets,
-            }));
         }
         Ok(Self {
             rowsets,
-            warnings: messages,
-            session_id: reader.session_id,
+            warnings,
+            session_id: stream.session_id(),
         })
     }
 }

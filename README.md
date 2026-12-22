@@ -18,11 +18,11 @@ What works on both targets:
 - Cancelling a running query from another thread
 - Any Discover request, returned as typed rows
 - Plain and compressed replies
+- Results of any size, read row by row as they arrive
 - Connections that outlive their first access token
 - Retries when the service is throttling or a connection drops
 
-Typed metadata readers, traces and streamed results come later. Today a result is
-held in memory.
+Typed metadata readers and traces come later.
 
 The driver returns rows, rowsets and events. It does not interpret DAX or
 models; that belongs to the caller.
@@ -62,6 +62,25 @@ cargo run --example xmla -- desktops
 cargo run --example xmla -- desktop 12345 query "EVALUATE {1}"
 ```
 
+### Large results
+
+`query` and `discover` return the whole result. `query_stream` and `discover_stream`
+hand over each row as it arrives, and keep only that one in memory:
+
+```rust
+use xmla_rs::ResultEvent;
+
+for event in connection.query_stream("EVALUATE Sales")? {
+    if let ResultEvent::Row(row) = event? {
+        println!("{row:?}");
+    }
+}
+```
+
+An error can still arrive after good rows, so treat a rowset as complete only once
+its `RowsetEnd` arrives. You can stop reading at any time and use the connection
+again.
+
 ### Retries
 
 On the service, the driver sends a request again when the service is throttling,
@@ -71,7 +90,8 @@ can't be reached, or drops the connection. It waits up to a minute in total;
 A query whose connection dropped may already have run, and the driver can't tell a
 query from a command that changes something. So it returns the error, unless you
 allow a second run with `repeat_queries(true)`. Discover requests are always safe to
-repeat.
+repeat. Once a stream has started, a dropped connection is always an error, because
+you already have some of its rows.
 
 A session can still end early, for example when the engine moves the model. Then
 `ServerError::is_session_lost()` is true and you need a new connection.

@@ -1,6 +1,7 @@
 //! Hand-written replies in the shapes the engines use.
 
 use super::*;
+use crate::ServerError;
 
 const SCHEMAS: &str = r#"xmlns:xsd="http://www.w3.org/2001/XMLSchema"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -222,6 +223,44 @@ fn a_late_error_keeps_only_finished_results() {
     assert_eq!(e.completed.len(), 1);
     assert_eq!(e.completed[0].rows, [[Value::Integer(1)]]);
     assert_eq!(e.primary().unwrap().text, "boom");
+}
+
+#[test]
+fn a_late_error_ends_a_stream() {
+    let failing = number(2).replace(
+        "</root>",
+        r#"<Messages><Warning WarningCode="5" Description="careful"/>
+           <Error ErrorCode="1" Description="boom"/><Warning WarningCode="6" Description="late"/>
+           </Messages></root>"#,
+    );
+    let reply = execute(&format!("<results>{}{failing}</results>", number(1)));
+    let mut stream = ResultStream::new(reply.as_bytes());
+    let mut events = Vec::new();
+    let error = loop {
+        match stream.next().unwrap() {
+            Ok(event) => events.push(event),
+            Err(Error::Server(e)) => break e,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    use ResultEvent::{Row, RowsetEnd, RowsetStart, Warning};
+    assert!(
+        matches!(
+            &events[..],
+            [
+                RowsetStart(_),
+                Row(_),
+                RowsetEnd,
+                RowsetStart(_),
+                Row(_),
+                Warning(_)
+            ]
+        ),
+        "{events:?}"
+    );
+    let texts: Vec<_> = error.messages.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(texts, ["careful", "boom", "late"]);
+    assert!(stream.next().is_none());
 }
 
 #[test]

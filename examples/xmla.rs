@@ -1,4 +1,4 @@
-//! Runs a query or a Discover request and prints the result.
+//! Runs a query or a Discover request and prints the rows as they arrive.
 //!
 //! ```text
 //! xmla desktops
@@ -9,8 +9,16 @@
 //! The service target gets its token from the Azure CLI, so run `az login` first. Set `XMLA_PLAIN`
 //! to ask for uncompressed replies.
 
-use std::{env, error::Error, process::Command};
-use xmla_rs::{AccessToken, ConnectOptions, Connection, DiscoverRequest, Encoding, Rowset, Value};
+use std::{
+    env,
+    error::Error,
+    io::{BufWriter, Write, stdout},
+    process::Command,
+};
+use xmla_rs::{
+    AccessToken, ConnectOptions, Connection, DiscoverRequest, Encoding, ResultEvent, ResultStream,
+    Value,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -43,9 +51,7 @@ fn main() -> Result<()> {
 fn run(mut connection: Connection, request: &[&str]) -> Result<()> {
     match request {
         ["query", dax] => {
-            for rowset in connection.query(dax)?.rowsets {
-                print(&rowset);
-            }
+            print(connection.query_stream(dax)?)?;
         }
         ["discover", rowset, restrictions @ ..] => {
             let mut request = DiscoverRequest::new(*rowset);
@@ -53,21 +59,31 @@ fn run(mut connection: Connection, request: &[&str]) -> Result<()> {
                 let (name, value) = restriction.split_once('=').ok_or(USAGE)?;
                 request = request.restrict(name, value);
             }
-            print(&connection.discover(&request)?);
+            print(connection.discover_stream(&request)?)?;
         }
         _ => return Err(USAGE.into()),
     }
     Ok(connection.close()?)
 }
 
-fn print(rowset: &Rowset) {
-    let names: Vec<_> = rowset.columns.iter().map(|c| c.name.as_str()).collect();
-    println!("{}", names.join("\t"));
-    for row in &rowset.rows {
-        let cells: Vec<_> = row.iter().map(show).collect();
-        println!("{}", cells.join("\t"));
+fn print(results: ResultStream) -> Result<()> {
+    let mut out = BufWriter::new(stdout().lock());
+    for event in results {
+        match event? {
+            ResultEvent::RowsetStart(columns) => {
+                let names: Vec<_> = columns.iter().map(|c| c.name.as_str()).collect();
+                writeln!(out, "{}", names.join("\t"))?;
+            }
+            ResultEvent::Row(row) => {
+                let cells: Vec<_> = row.iter().map(show).collect();
+                writeln!(out, "{}", cells.join("\t"))?;
+            }
+            ResultEvent::RowsetEnd => writeln!(out)?,
+            ResultEvent::Warning(warning) => eprintln!("{}", warning.text),
+            _ => {}
+        }
     }
-    println!();
+    Ok(out.flush()?)
 }
 
 fn show(value: &Value) -> String {
