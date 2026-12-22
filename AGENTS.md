@@ -47,6 +47,11 @@ Each block states why it is sound.
 
 - An XMLA error arrives with HTTP 200. Read the body to know whether a request
   worked.
+- Throttling can arrive as an engine error with HTTP 200, not only as HTTP 429. We saw
+  `0xC1010029` once, on a trivial query while the server was low on memory. Nothing says
+  whether such a request can have run, so the driver assumes it can.
+- The service can end a session in use when it moves the model: `0xC11C001F` first, and
+  `0xC10C000A` for every request after it.
 - A capacity token that is refused gives HTTP 401, so the request did not run. A bad
   Entra token gives HTTP 403 on the workspace list.
 - A capacity token expires with the Entra token it came from. A new one works in the

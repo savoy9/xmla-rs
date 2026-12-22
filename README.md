@@ -107,11 +107,12 @@ On the service, the driver sends a request again when the service is throttling,
 can't be reached, or drops the connection. It waits up to a minute in total;
 `retry_time` changes that, and `on_retry` tells you about each one.
 
-A query whose connection dropped may already have run, and the driver can't tell a
-query from a command that changes something. So it returns the error, unless you
-allow a second run with `repeat_queries(true)`. Discover requests are always safe to
-repeat. Once a stream has started, a dropped connection is always an error, because
-you already have some of its rows.
+A query whose connection dropped may already have run. So may one that the engine
+stopped because the server was low on memory (`ServerError::is_throttled()`). The
+driver can't tell a query from a command that changes something, so it returns the
+error, unless you allow a second run with `repeat_queries(true)`. Discover requests
+are always safe to repeat. Once a stream has started, a dropped connection or an
+error from the engine always ends it, because you may already have some of its rows.
 
 A session can still end early, for example when the engine moves the model. Then
 `ServerError::is_session_lost()` is true and you need a new connection.
