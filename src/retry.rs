@@ -95,6 +95,8 @@ impl Attempts<'_> {
                 retry_after,
                 ..
             } => (false, *retry_after, u32::MAX),
+            // We don't know whether this can stop a request that is already running.
+            Error::Server(e) if e.is_throttled() => (true, None, u32::MAX),
             Error::Http {
                 status: 502..=504,
                 retry_after,

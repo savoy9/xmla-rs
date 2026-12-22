@@ -132,13 +132,19 @@ impl ServerError {
     /// Whether the session no longer exists, so that only a new connection can help. The engine ends
     /// sessions that are idle for long, or when it moves or reloads the model.
     pub fn is_session_lost(&self) -> bool {
-        self.has_code(SESSION_LOST)
+        self.has_code(SESSION_LOST) || self.has_code(SESSION_MOVED)
     }
 
     /// Whether the engine's edition or the model's compatibility level lacks what was asked for. For
     /// example, a model below level 1702 has no functions to list.
     pub fn is_unavailable(&self) -> bool {
         self.has_code(UNAVAILABLE)
+    }
+
+    /// Whether the service refused or stopped the request to protect a busy server. The same request
+    /// can work a little later, but the engine may already have run part of it.
+    pub fn is_throttled(&self) -> bool {
+        self.has_code(THROTTLED)
     }
 
     fn has_code(&self, code: u32) -> bool {
@@ -151,6 +157,10 @@ const CANCELLED: u32 = 0xc11c_000a;
 /// "Either the session does not exist or it has already expired." Also the reply to a request to
 /// end a session.
 const SESSION_LOST: u32 = 0xc10c_000a;
+/// "The session was cancelled because the session's current owning core service has changed."
+const SESSION_MOVED: u32 = 0xc11c_001f;
+/// "The operation was throttled by Power BI because the server is under memory pressure."
+const THROTTLED: u32 = 0xc101_0029;
 /// "... unavailable in the current edition of the server or the compatibility level of the database."
 const UNAVAILABLE: u32 = 0xc142_0029;
 

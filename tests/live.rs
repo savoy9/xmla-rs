@@ -430,7 +430,8 @@ fn outlives_its_first_token() {
             0 | 1 => Ok(AccessToken::new(&*first)),
             _ => az_token(),
         };
-        Connection::service(&workspace, &model, tokens, &options()).unwrap()
+        let options = options().repeat_queries(true);
+        Connection::service(&workspace, &model, tokens, &options).unwrap()
     };
     let mut busy = connect();
     let mut idle = connect();
@@ -438,8 +439,12 @@ fn outlives_its_first_token() {
     // Services usually accept a token for up to five minutes too long.
     let end = expires + Duration::from_secs(360);
     loop {
-        let result = busy.query("EVALUATE {1}").unwrap();
-        assert_eq!(result.rowsets[0].rows, one);
+        match busy.query("EVALUATE {1}") {
+            Ok(result) => assert_eq!(result.rowsets[0].rows, one),
+            // A busy capacity says nothing about tokens.
+            Err(Error::Server(e)) if e.is_throttled() => println!("throttled"),
+            Err(e) => panic!("{e}"),
+        }
         let left = expires.duration_since(SystemTime::now());
         let asked = asked.load(Ordering::Relaxed);
         println!("first token: {left:?} left; tokens asked for: {asked}");

@@ -89,9 +89,10 @@ impl ConnectOptions {
         self
     }
 
-    /// Allows [`query`](crate::Connection::query) to send its text again after a dropped connection,
-    /// when the engine may already have run it. Turn this on only if every text you pass is a query
-    /// that changes nothing.
+    /// Allows [`query`](crate::Connection::query) to send its text again when the engine may already
+    /// have run it: after a dropped connection, or when the engine reports that
+    /// [it was throttled](crate::ServerError::is_throttled). Turn this on only if every text you pass
+    /// is a query that changes nothing.
     #[must_use]
     pub fn repeat_queries(mut self, allow: bool) -> Self {
         self.repeat_queries = allow;

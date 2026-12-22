@@ -492,6 +492,7 @@ mod tests {
             let options = options.on_retry(move |r| {
                 let cause = match &r.cause {
                     Error::Http { status, .. } => status.to_string(),
+                    Error::Server(_) => "server".into(),
                     _ => "network".into(),
                 };
                 let _ = sender.send(Retry {
@@ -722,6 +723,37 @@ mod tests {
         let hour = Duration::from_secs(3600);
         assert!(matches!(error, Error::Http { retry_after: Some(t), .. } if t == hour));
         assert!(fake.retries().is_empty());
+    }
+
+    #[test]
+    fn a_request_the_engine_throttled_may_have_run() {
+        let throttled = || {
+            xml(
+                "<return><root><Exception/><Messages><Error ErrorCode=\"3238068265\" \
+                Description=\"Busy\"/></Messages></root></return>",
+            )
+        };
+        let fake = Fake::new(vec![
+            throttled(),
+            xml(EMPTY),
+            throttled(),
+            throttled(),
+            xml(ONE),
+            throttled(),
+        ]);
+        let mut connection = fake.connect().unwrap();
+        assert_eq!(fake.retries(), [("server".to_owned(), 1, true)]);
+        assert!(connection.discover(&DiscoverRequest::new("X")).is_ok());
+        assert_eq!(fake.retries().len(), 2);
+        let error = connection.query("EVALUATE {1}").unwrap_err();
+        assert!(matches!(error, Error::Server(e) if e.is_throttled()));
+        assert!(fake.retries().is_empty());
+
+        let options = ConnectOptions::default().repeat_queries(true);
+        let acts = vec![xml(EMPTY), throttled(), xml(ONE)];
+        let fake = Fake::with(acts, options, |_| unreachable!());
+        assert!(fake.connect().unwrap().query("EVALUATE {1}").is_ok());
+        assert_eq!(fake.retries(), [("server".to_owned(), 1, true)]);
     }
 
     #[test]
