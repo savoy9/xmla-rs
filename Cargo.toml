@@ -1,0 +1,16 @@
+[package]
+name = "xmla-rs"
+version = "0.1.0"
+edition = "2024"
+description = "XMLA driver for Power BI semantic models and local Power BI Desktop"
+license = "MIT"
+repository = "https://github.com/savoy9/xmla-rs"
+publish = false
+
+[lints.rust]
+# Denied rather than forbidden so that the Windows sign-in module can opt in.
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[lints.clippy]
+all = "deny"
