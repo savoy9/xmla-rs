@@ -126,7 +126,7 @@ impl<S: Read + Write, C: Security> TcpTransport<S, C> {
     /// Writes a framed message, after which only its reply can be read.
     fn write(&mut self, message: &[u8]) -> Result<()> {
         if !self.is_ready {
-            return Err(Error::ConnectionUnusable);
+            return Err(Error::Protocol("the last reply was not read".into()));
         }
         self.is_ready = false;
         self.stream.get_mut().write_all(message)?;
@@ -153,6 +153,10 @@ impl<S: Read + Write + Send, C: Security> Transport for TcpTransport<S, C> {
             sealed.extend(token);
         }
         self.write(&dime::frame(options, &sealed)?)
+    }
+
+    fn is_ready(&self) -> bool {
+        self.is_ready
     }
 
     fn reply(&mut self) -> Result<Box<dyn Read + '_>> {
@@ -375,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn a_half_read_reply_blocks_the_next_request() {
+    fn a_half_read_reply_makes_the_transport_unusable() {
         let replies = vec![
             handshake("challenge"),
             handshake(""),
@@ -383,14 +387,14 @@ mod tests {
             sealed(REPLY, 40),
         ];
         let (mut transport, _) = sign_in(replies, true).unwrap();
+        exchange(&mut transport, "whole").unwrap();
+        assert!(transport.is_ready());
         transport.send(&request("first")).unwrap();
         let mut body = transport.reply().unwrap();
         body.read_exact(&mut [0; 100]).unwrap();
         drop(body);
-        assert!(matches!(
-            transport.send(&request("second")),
-            Err(Error::ConnectionUnusable)
-        ));
+        assert!(!transport.is_ready());
+        assert!(transport.send(&request("second")).is_err());
     }
 
     #[test]

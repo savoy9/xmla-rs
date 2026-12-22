@@ -17,8 +17,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use xmla_rs::{
-    AccessToken, ColumnType, ConnectOptions, Connection, DiscoverRequest, Encoding, Error, Rowset,
-    Value,
+    AccessToken, ColumnType, ConnectOptions, Connection, DiscoverRequest, Encoding, Error,
+    ResultEvent, Rowset, Value,
 };
 
 const QUERIES: [&str; 10] = [
@@ -55,6 +55,14 @@ const QUERIES: [&str; 10] = [
     r#"EVALUATE ROW("ok", 1) EVALUATE ROW("bad", ERROR("boom <1> & 2"))"#,
     "EVALUATE {1",
 ];
+
+/// More rows than the network can hold on their way to a caller that stops reading.
+const LARGE: &str = r#"EVALUATE SELECTCOLUMNS(GENERATESERIES(1, 1000000), "i", [Value],
+    "x", SQRT([Value]), "s", "row " & MOD([Value], 97))"#;
+
+/// The most rows to read from one rowset, so that a test can't pull a large one from a shared
+/// capacity by accident.
+const ROW_LIMIT: usize = 10_000;
 
 /// About 20 seconds of work.
 const SLOW: &str = r#"EVALUATE ROW("n", SUMX(GENERATESERIES(1, 40000), VAR a = [Value]
@@ -105,12 +113,12 @@ impl Target {
     fn adomd(&self, requests: &[Json]) -> Vec<Json> {
         let input = match self {
             Self::Service { workspace, model } => json!({
-                "connection": format!("Data Source={workspace};Initial Catalog={model}"),
+                "connection": format!("Data Source={workspace};Initial Catalog={model};Timeout=30"),
                 "token": token(),
                 "requests": requests,
             }),
             Self::Desktop { port } => json!({
-                "connection": format!("Data Source=localhost:{port}"),
+                "connection": format!("Data Source=localhost:{port};Timeout=30"),
                 "requests": requests,
             }),
         };
@@ -135,7 +143,7 @@ impl Target {
 
 fn options() -> ConnectOptions {
     ConnectOptions::default()
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(30))
         .application_name("xmla-rs live tests")
         .on_retry(|r| println!("retry in {:?}: {}", r.delay, r.cause))
 }
@@ -247,7 +255,36 @@ fn differences(ours: &Rowset, theirs: &Json, on_service: bool) -> Vec<String> {
     found
 }
 
+/// Reads a rowset up to the limit, and whether that was all of it.
+fn discover(
+    connection: &mut Connection,
+    request: &DiscoverRequest,
+) -> xmla_rs::Result<(Rowset, bool)> {
+    let canceller = connection.canceller();
+    let (mut columns, mut rows) = (Vec::new(), Vec::new());
+    for event in connection.discover_stream(request)? {
+        match event? {
+            ResultEvent::RowsetStart(found) => columns = found,
+            ResultEvent::Row(_) if rows.len() == ROW_LIMIT => {
+                canceller.cancel()?;
+                return Ok((Rowset { columns, rows }, false));
+            }
+            ResultEvent::Row(row) => rows.push(row),
+            _ => {}
+        }
+    }
+    Ok((Rowset { columns, rows }, true))
+}
+
 fn compare_with_adomd(target: &Target) {
+    // ADOMD.NET has no limit, so it only gets rowsets that are known to be small.
+    let mut connection = target.connect(Encoding::Xpress);
+    for name in DISCOVERS {
+        let (_, all) = discover(&mut connection, &DiscoverRequest::new(name)).unwrap();
+        assert!(all, "{name} is too large to compare");
+    }
+    connection.close().unwrap();
+
     let queries = QUERIES.iter().map(|q| json!({ "query": q }));
     let discovers = DISCOVERS.iter().map(|d| json!({ "discover": d }));
     let theirs = target.adomd(&queries.chain(discovers).collect::<Vec<_>>());
@@ -290,7 +327,7 @@ fn compare_with_adomd(target: &Target) {
             }
         }
         for (name, theirs) in DISCOVERS.iter().zip(&theirs[QUERIES.len()..]) {
-            let ours = connection.discover(&DiscoverRequest::new(*name)).unwrap();
+            let (ours, _) = discover(&mut connection, &DiscoverRequest::new(*name)).unwrap();
             let theirs = &theirs["rowsets"][0];
             found.extend(
                 differences(&ours, theirs, on_service)
@@ -335,6 +372,37 @@ fn cancel(target: &Target) {
         connection.query("EVALUATE {2}").unwrap().rowsets[0].rows,
         [[Value::Integer(2)]]
     );
+    connection.close().unwrap();
+}
+
+fn stream(target: &Target) {
+    let mut connection = target.connect(Encoding::Xpress);
+    let start = Instant::now();
+    let mut first = None;
+    let mut rows = 0;
+    for event in connection.query_stream(LARGE).unwrap() {
+        if let ResultEvent::Row(_) = event.unwrap() {
+            first.get_or_insert_with(|| start.elapsed());
+            rows += 1;
+        }
+    }
+    let (first, all) = (first.unwrap(), start.elapsed());
+    println!("first row after {first:?}, all {rows} after {all:?}");
+    assert_eq!(rows, 1_000_000);
+    assert!(first < all / 2, "the rows arrived all at once");
+
+    // The session goes on after a stream is dropped early, with and without a cancel.
+    let canceller = connection.canceller();
+    for cancel in [false, true] {
+        let mut stream = connection.query_stream(LARGE).unwrap();
+        assert!(stream.next().unwrap().is_ok());
+        if cancel {
+            canceller.cancel().unwrap();
+        }
+        drop(stream);
+        let result = connection.query("EVALUATE {1}").unwrap();
+        assert_eq!(result.rowsets[0].rows, [[Value::Integer(1)]]);
+    }
     connection.close().unwrap();
 }
 
@@ -390,13 +458,12 @@ fn outlives_its_first_token() {
     println!("idle session: {:?}", idle.query("EVALUATE {1}").map(|_| ()));
 }
 
-/// Reads every rowset the engine lists. The engine may refuse one, but the driver must be able to
+/// Reads every rowset the engine lists, up to the row limit. The engine may refuse one, but the driver must be able to
 /// read whatever it returns.
 fn discover_everything(target: &Target) {
     let mut connection = target.connect(Encoding::Xpress);
-    let list = connection
-        .discover(&DiscoverRequest::new("DISCOVER_SCHEMA_ROWSETS"))
-        .unwrap();
+    let request = DiscoverRequest::new("DISCOVER_SCHEMA_ROWSETS");
+    let (list, _) = discover(&mut connection, &request).unwrap();
     let name = list.column_index("SchemaName").unwrap();
     let (mut read, mut refused, mut bad) = (0, 0, Vec::new());
     for row in &list.rows {
@@ -410,12 +477,17 @@ fn discover_everything(target: &Target) {
             // Without this it returns every distinct value of every column in the model.
             request = request.restrict("DIMENSION_UNIQUE_NAME", "[Measures]");
         }
-        let result = connection.discover(&request);
+        let result = discover(&mut connection, &request);
         if start.elapsed() > Duration::from_secs(5) {
             println!("{name} took {:?}", start.elapsed());
         }
         match result {
-            Ok(_) => read += 1,
+            Ok((_, all)) => {
+                read += 1;
+                if !all {
+                    println!("{name} has more than {ROW_LIMIT} rows");
+                }
+            }
             Err(Error::Server(_)) => refused += 1,
             Err(e) => {
                 bad.push(format!("{name}: {e}"));
@@ -442,6 +514,12 @@ fn service_cancel() {
 
 #[test]
 #[ignore = "needs a Power BI workspace"]
+fn service_stream() {
+    stream(&Target::service());
+}
+
+#[test]
+#[ignore = "needs a Power BI workspace"]
 fn service_discover_everything() {
     discover_everything(&Target::service());
 }
@@ -456,6 +534,12 @@ fn desktop_matches_adomd() {
 #[ignore = "needs a running Power BI Desktop"]
 fn desktop_cancel() {
     cancel(&Target::desktop());
+}
+
+#[test]
+#[ignore = "needs a running Power BI Desktop"]
+fn desktop_stream() {
+    stream(&Target::desktop());
 }
 
 #[test]

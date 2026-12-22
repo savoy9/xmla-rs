@@ -55,17 +55,20 @@ Each block states why it is sound.
   request ran. Only requests that change nothing are repeated.
 - A blank is a missing element. An empty string is an empty element.
 - When a later `EVALUATE` fails, the results before it are still in the reply.
-- A local connection that failed in the middle of a reply can't be reused, because
-  the rest of that reply is still on its way. The transport refuses it.
+- A local connection whose reply wasn't read to the end can't be reused, because the
+  rest of that reply is still on its way. The driver opens another one in the same
+  session.
+- On Desktop the engine's timeout keeps running while a slow caller reads a stream.
 - `MDSCHEMA_MEMBERS` without a restriction returns every distinct value of every
   column. That is customer data, and gigabytes of it on a large model.
 
 ## Live tests
 
-`tests/live.rs` compares the driver with ADOMD.NET, cancels a query, and reads
-every rowset the engine offers. Run it after changing a transport, the reply
+`tests/live.rs` compares the driver with ADOMD.NET, cancels a query, streams a
+large result, and reads every rowset the engine offers. Run it after changing a transport, the reply
 parser or endpoint resolution. It needs the .NET 9 SDK, and `az login` for the
-service. The tests only read, and no query touches the model's data.
+service. The tests only read, no query touches the model's data, and every Discover
+stops at a row limit. Keep it that way: the target can be a shared capacity.
 
 ```powershell
 $env:XMLA_RS_TEST_DESKTOP_PORT = "12345"   # cargo run --example xmla -- desktops

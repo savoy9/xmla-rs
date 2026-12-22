@@ -1,11 +1,11 @@
 //! Connections, queries and cancelling.
 
 use crate::{
-    ConnectOptions, Error, QueryResult, Result, Rowset, TokenSource,
+    ConnectOptions, Error, QueryResult, Result, ResultStream, Rowset, TokenSource,
     retry::{Repeat, Retrier},
     service,
-    soap::{Context, Session},
-    transport::{Route, Transport, exchange},
+    soap::{Context, Request, Session},
+    transport::{Route, Transport, exchange, stream},
 };
 use std::sync::Arc;
 
@@ -85,26 +85,54 @@ impl Connection {
         })
     }
 
-    /// Runs a DAX query and returns one rowset per `EVALUATE`.
+    /// Runs a DAX query and returns one rowset per `EVALUATE`. For results that may not fit in
+    /// memory, use [`query_stream`](Self::query_stream).
     ///
     /// If an `EVALUATE` fails, the error holds the results that were complete before it.
     ///
     /// The text goes to the engine unchanged, and an engine also accepts other statements here.
     /// Don't pass text from a source you wouldn't trust with your permissions on the model.
     pub fn query(&mut self, dax: &str) -> Result<QueryResult> {
-        let request = self
-            .context
-            .statement(Session::Use(&self.canceller.session), dax);
-        let repeat = match self.context.options.repeat_queries {
-            true => Repeat::Always,
-            false => Repeat::IfNotRun,
-        };
-        let attempts = self.canceller.retrier.start(repeat);
-        let reply = exchange(&mut *self.transport, &request, attempts)?;
+        let request = self.query_request(dax);
+        let attempts = self.canceller.retrier.start(self.query_repeat());
+        let reply = exchange(
+            ready(&mut self.transport, &self.canceller)?,
+            &request,
+            attempts,
+        )?;
         Ok(QueryResult {
             rowsets: reply.rowsets,
             warnings: reply.warnings,
         })
+    }
+
+    /// Runs a DAX query like [`query`](Self::query), and returns its rows as they arrive.
+    ///
+    /// The connection is busy until you drop the stream. To stop the engine as well, take a
+    /// [`canceller`](Self::canceller) first and call it before you drop the stream.
+    ///
+    /// The driver can send the query again until its reply starts, by the same rules as `query`. A
+    /// connection that drops later is an error in the stream.
+    pub fn query_stream(&mut self, dax: &str) -> Result<ResultStream<'_>> {
+        let request = self.query_request(dax);
+        let attempts = self.canceller.retrier.start(self.query_repeat());
+        stream(
+            ready(&mut self.transport, &self.canceller)?,
+            &request,
+            attempts,
+        )
+    }
+
+    fn query_request(&self, dax: &str) -> Request {
+        self.context
+            .statement(Session::Use(&self.canceller.session), dax)
+    }
+
+    fn query_repeat(&self) -> Repeat {
+        match self.context.options.repeat_queries {
+            true => Repeat::Always,
+            false => Repeat::IfNotRun,
+        }
     }
 
     /// Runs a Discover request, which reads metadata about the engine or model.
@@ -113,13 +141,28 @@ impl Connection {
             .context
             .discover(Session::Use(&self.canceller.session), request)?;
         let attempts = self.canceller.retrier.start(Repeat::Always);
-        let mut rowsets = exchange(&mut *self.transport, &request, attempts)?.rowsets;
+        let transport = ready(&mut self.transport, &self.canceller)?;
+        let mut rowsets = exchange(transport, &request, attempts)?.rowsets;
         match (rowsets.pop(), rowsets.is_empty()) {
             (Some(rowset), true) => Ok(rowset),
             _ => Err(Error::Protocol(
                 "a Discover reply without exactly one rowset".into(),
             )),
         }
+    }
+
+    /// Runs a Discover request like [`discover`](Self::discover), and returns its rows as they
+    /// arrive. What [`query_stream`](Self::query_stream) says about streams applies here too.
+    pub fn discover_stream(&mut self, request: &DiscoverRequest) -> Result<ResultStream<'_>> {
+        let request = self
+            .context
+            .discover(Session::Use(&self.canceller.session), request)?;
+        let attempts = self.canceller.retrier.start(Repeat::Always);
+        stream(
+            ready(&mut self.transport, &self.canceller)?,
+            &request,
+            attempts,
+        )
     }
 
     /// Returns a handle that can stop this connection's queries from another thread.
@@ -133,12 +176,24 @@ impl Connection {
             .context
             .statement(Session::End(&self.canceller.session), "");
         let attempts = self.canceller.retrier.start(Repeat::Never);
-        match exchange(&mut *self.transport, &request, attempts) {
+        let transport = ready(&mut self.transport, &self.canceller)?;
+        match exchange(transport, &request, attempts) {
             // This is also how the engine confirms that the session ended.
             Err(Error::Server(e)) if e.is_session_lost() => Ok(()),
             other => other.map(|_| ()),
         }
     }
+}
+
+/// Replaces a transport that can't be used again. The session doesn't depend on it.
+fn ready<'a>(
+    transport: &'a mut Box<dyn Transport>,
+    canceller: &Canceller,
+) -> Result<&'a mut dyn Transport> {
+    if !transport.is_ready() {
+        *transport = canceller.route.open()?;
+    }
+    Ok(&mut **transport)
 }
 
 /// Stops a [`Connection`]'s running request. Cheap to clone and usable from any thread.
@@ -190,5 +245,73 @@ impl DiscoverRequest {
     pub fn restrict(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.restrictions.push((name.into(), value.into()));
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Read,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    const REPLY: &str = "<Envelope><Header><Session SessionId=\"S\"/></Header><Body><root><schema>\
+        <complexType name=\"row\"><element name=\"n\" type=\"long\"/></complexType></schema>\
+        <row><n>1</n></row></root></Body></Envelope>";
+
+    /// Can be used again only after a reply was read to its end, like a local connection.
+    struct Once {
+        reply: &'static [u8],
+    }
+
+    impl Transport for Once {
+        fn send(&mut self, request: &Request) -> Result<()> {
+            assert!(self.is_ready());
+            assert!(request.envelope.contains("Session"));
+            self.reply = REPLY.as_bytes();
+            Ok(())
+        }
+
+        fn reply(&mut self) -> Result<Box<dyn Read + '_>> {
+            Ok(Box::new(self))
+        }
+
+        fn is_ready(&self) -> bool {
+            self.reply.is_empty()
+        }
+    }
+
+    impl Read for Once {
+        /// Hands over one byte at a time, so that a reader can't finish early.
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.reply.read(&mut buffer[..1])
+        }
+    }
+
+    #[derive(Default)]
+    struct Counted(AtomicUsize);
+
+    impl Route for Counted {
+        fn open(&self) -> Result<Box<dyn Transport>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Once { reply: b"" }))
+        }
+    }
+
+    #[test]
+    fn an_unusable_transport_is_replaced() {
+        let route = Arc::new(Counted::default());
+        let options = ConnectOptions::default();
+        let retrier = Retrier::new(&options);
+        let mut connection = Connection::open(route.clone(), None, &options, retrier).unwrap();
+        let opened = || route.0.load(Ordering::Relaxed);
+
+        assert_eq!(connection.query_stream("q").unwrap().count(), 3);
+        assert_eq!(connection.query("q").unwrap().rowsets[0].rows.len(), 1);
+        assert_eq!(opened(), 1);
+        assert!(connection.query_stream("q").unwrap().next().is_some());
+        assert_eq!(connection.query("q").unwrap().rowsets[0].rows.len(), 1);
+        assert_eq!(opened(), 2);
     }
 }

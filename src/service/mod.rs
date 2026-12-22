@@ -35,7 +35,7 @@ pub(crate) fn route(
         resolve::capacity_token(&rest, &ask(&*tokens)?, &request)
     };
     Ok(http::HttpRoute::new(
-        http::agent(limit),
+        http::streaming_agent(limit),
         endpoint,
         credential,
         Box::new(renew),

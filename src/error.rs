@@ -48,8 +48,6 @@ pub enum Error {
     UntrustedHost(String),
     /// The reply is not what the protocol describes.
     Protocol(String),
-    /// An earlier failure left the local connection in an unknown state. Open a new one.
-    ConnectionUnusable,
 }
 
 impl fmt::Display for Error {
@@ -76,9 +74,6 @@ impl fmt::Display for Error {
             Self::SignIn(why) => write!(f, "sign-in failed: {why}"),
             Self::UntrustedHost(host) => write!(f, "refused to contact untrusted host {host:?}"),
             Self::Protocol(why) => write!(f, "unexpected reply: {why}"),
-            Self::ConnectionUnusable => {
-                f.write_str("the connection failed earlier and cannot be reused")
-            }
         }
     }
 }
@@ -113,7 +108,8 @@ pub struct ServerError {
     /// What the engine said, warnings included. There is always at least one error.
     pub messages: Vec<ServerMessage>,
     /// Results that were complete before the failure. The `EVALUATE` that failed is the one at
-    /// index `completed.len()`; any rows it had already returned are dropped.
+    /// index `completed.len()`; any rows it had already returned are dropped. This is always empty
+    /// in the error that ends a [`ResultStream`](crate::ResultStream).
     pub completed: Vec<Rowset>,
 }
 
