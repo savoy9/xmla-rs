@@ -5,7 +5,9 @@
 //! `THIRD-PARTY-NOTICES.md`.
 
 use crate::{AccessToken, Error, Result};
+use chrono::DateTime;
 use serde_json::{Value as Json, json};
+use std::time::SystemTime;
 
 const WORKSPACES: &str =
     "https://api.powerbi.com/powerbi/databases/v201606/workspaces?includeMyWorkspace=true";
@@ -22,14 +24,21 @@ const TRUSTED: [&str; 3] = [
 /// Where to send XMLA requests for one model, and what to send with them.
 pub(super) struct Endpoint {
     pub(super) url: String,
-    /// A credential, so never print it.
-    pub(super) authorization: String,
     pub(super) headers: Vec<(&'static str, String)>,
+    /// What to ask [`capacity_token`] for.
+    pub(super) token_request: Json,
+}
+
+/// Proof to the capacity that the caller may use the model. Never print it.
+pub(super) struct Credential {
+    /// The value of the `Authorization` header.
+    pub(super) authorization: String,
+    pub(super) expires: Option<SystemTime>,
 }
 
 /// JSON calls, separated out so that tests can answer them.
 pub(super) trait Rest {
-    /// Sends one request without following redirects. No body means GET.
+    /// Makes one call without following redirects. No body means GET. A refusal is an error.
     fn call(&self, call: &RestCall<'_>) -> Result<RestReply>;
 }
 
@@ -40,10 +49,10 @@ pub(super) struct RestCall<'a> {
     pub(super) body: Option<&'a Json>,
 }
 
-pub(super) struct RestReply {
-    pub(super) status: u16,
-    pub(super) location: Option<String>,
-    pub(super) body: Json,
+pub(super) enum RestReply {
+    Body(Json),
+    /// The same request belongs at this URL.
+    Moved(String),
 }
 
 pub(super) fn resolve(
@@ -51,7 +60,7 @@ pub(super) fn resolve(
     workspace: &str,
     model: &str,
     token: &AccessToken,
-) -> Result<Endpoint> {
+) -> Result<(Endpoint, Credential)> {
     let bearer = token.header("Bearer");
 
     let step = "listing workspaces";
@@ -66,8 +75,7 @@ pub(super) fn resolve(
     let capacity_uri = text(found, "capacityUri").ok_or_else(no_capacity)?;
     let workspace_id = text(found, "id").ok_or_else(|| missing(step, "id"))?;
 
-    let step = "getting a capacity token";
-    let request = json!({
+    let token_request = json!({
         "capacityObjectId": capacity,
         "workspaceObjectId": workspace_id,
         "datasetName": model,
@@ -75,8 +83,7 @@ pub(super) fn resolve(
         "bypassBuildPermission": false,
         "intendedUsage": 0,
     });
-    let reply = call(rest, step, CAPACITY_TOKEN, Some(&bearer), Some(&request))?;
-    let capacity_token = text(&reply, "Token").ok_or_else(|| missing(step, "Token"))?;
+    let credential = capacity_token(rest, token, &token_request)?;
 
     let step = "resolving the cluster";
     // The address looks like `pbidedicated://host/server`.
@@ -99,13 +106,33 @@ pub(super) fn resolve(
 
     let url = format!("https://{cluster}/webapi/xmla");
     check_host(&url)?;
-    Ok(Endpoint {
+    let endpoint = Endpoint {
         url,
-        authorization: format!("MwcToken {capacity_token}"),
         headers: vec![
             ("x-ms-xmlaserver", core.to_owned()),
             ("x-ms-xmladatabase", model.to_owned()),
         ],
+        token_request,
+    };
+    Ok((endpoint, credential))
+}
+
+/// Exchanges the caller's token for one that the capacity accepts. It expires with the caller's.
+pub(super) fn capacity_token(
+    rest: &dyn Rest,
+    token: &AccessToken,
+    request: &Json,
+) -> Result<Credential> {
+    let step = "getting a capacity token";
+    let bearer = token.header("Bearer");
+    let reply = call(rest, step, CAPACITY_TOKEN, Some(&bearer), Some(request))?;
+    let token = text(&reply, "Token").ok_or_else(|| missing(step, "Token"))?;
+    Ok(Credential {
+        authorization: format!("MwcToken {token}"),
+        // Without a time, the token is replaced once the capacity refuses it.
+        expires: text(&reply, "Expiration")
+            .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+            .map(Into::into),
     })
 }
 
@@ -126,10 +153,9 @@ fn call(
             authorization,
             body,
         })?;
-        match (reply.status, reply.location) {
-            (307 | 308, Some(next)) => url = next,
-            (200..300, _) => return Ok(reply.body),
-            (status, _) => return Err(Error::Http { step, status }),
+        match reply {
+            RestReply::Body(body) => return Ok(body),
+            RestReply::Moved(next) => url = next,
         }
     }
     Err(Error::Protocol(format!("{step}: too many redirects")))
@@ -166,7 +192,7 @@ fn missing(step: &str, field: &str) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::{cell::RefCell, time::Duration};
 
     /// URL, authorization and body.
     type Sent = (String, Option<String>, Option<Json>);
@@ -187,7 +213,7 @@ mod tests {
             }
         }
 
-        fn resolve(&self) -> Result<Endpoint> {
+        fn resolve(&self) -> Result<(Endpoint, Credential)> {
             resolve(
                 self,
                 "Sales Team",
@@ -209,19 +235,11 @@ mod tests {
     }
 
     fn ok(body: Json) -> RestReply {
-        RestReply {
-            status: 200,
-            location: None,
-            body,
-        }
+        RestReply::Body(body)
     }
 
     fn redirect(to: &str) -> RestReply {
-        RestReply {
-            status: 307,
-            location: Some(to.into()),
-            body: Json::Null,
-        }
+        RestReply::Moved(to.into())
     }
 
     fn workspaces() -> RestReply {
@@ -242,20 +260,23 @@ mod tests {
         let script = Script::new(vec![
             workspaces(),
             redirect(moved),
-            ok(json!({ "Token": "capacity-token" })),
+            ok(json!({ "Token": "capacity-token", "Expiration": "2030-01-01T00:00:00+00:00" })),
             cluster("node.pbidedicated.windows.net"),
         ]);
-        let endpoint = script.resolve().unwrap();
+        let (endpoint, credential) = script.resolve().unwrap();
         assert_eq!(
             endpoint.url,
             "https://node.pbidedicated.windows.net/webapi/xmla"
         );
-        assert_eq!(endpoint.authorization, "MwcToken capacity-token");
+        assert_eq!(credential.authorization, "MwcToken capacity-token");
+        let expires = SystemTime::UNIX_EPOCH + Duration::from_secs(1_893_456_000);
+        assert_eq!(credential.expires, Some(expires));
         assert_eq!(endpoint.headers[0], ("x-ms-xmlaserver", "core1".to_owned()));
 
         let sent = script.sent.borrow();
         let bearer = Some("Bearer user-token".to_owned());
         assert_eq!((&sent[2].0[..], &sent[2].1), (moved, &bearer));
+        assert_eq!(sent[1].2.as_ref(), Some(&endpoint.token_request));
         assert_eq!(sent[1].2, sent[2].2, "the redirected call repeats its body");
         assert_eq!(sent[2].2.as_ref().unwrap()["datasetName"], "Model é");
         assert_eq!(
@@ -297,17 +318,6 @@ mod tests {
         let shared = json!([{ "name": "Sales Team", "id": "w", "capacityObjectId": null }]);
         let script = Script::new(vec![ok(shared)]);
         assert!(matches!(script.resolve(), Err(Error::NoCapacity(_))));
-
-        let expired = RestReply {
-            status: 401,
-            location: None,
-            body: Json::Null,
-        };
-        let script = Script::new(vec![expired]);
-        assert!(matches!(
-            script.resolve(),
-            Err(Error::Http { status: 401, .. })
-        ));
 
         let script = Script::new(vec![workspaces(), ok(json!({}))]);
         assert!(matches!(script.resolve(), Err(Error::Protocol(_))));

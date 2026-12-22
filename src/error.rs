@@ -1,7 +1,7 @@
 //! Errors.
 
 use crate::Rowset;
-use std::{fmt, io};
+use std::{fmt, io, time::Duration};
 
 /// Shorthand for a result with this crate's [`enum@Error`].
 pub type Result<T> = std::result::Result<T, Error>;
@@ -18,17 +18,25 @@ pub enum Error {
     WorkspaceNotFound(String),
     /// The workspace has no capacity that offers XMLA.
     NoCapacity(String),
-    /// A service call was refused. Status 401 usually means the token has expired.
+    /// The [`TokenSource`](crate::TokenSource) gave no token.
+    Token(Box<dyn std::error::Error + Send + Sync>),
+    /// A service call was refused. Status 401 or 403 can mean that the token has expired.
     Http {
         /// The call that failed.
         step: &'static str,
         /// The HTTP status code.
         status: u16,
+        /// The service's name for the problem, if it gave one.
+        code: Option<String>,
+        /// How long the service asked to be left alone.
+        retry_after: Option<Duration>,
     },
     /// The network failed while talking to the service.
     Network {
         /// The call that failed.
         step: &'static str,
+        /// Whether the request may have reached the engine and run.
+        may_have_run: bool,
         /// What went wrong.
         source: Box<dyn std::error::Error + Send + Sync>,
     },
@@ -56,8 +64,14 @@ impl fmt::Display for Error {
                     "workspace {name:?} is not on a capacity that offers XMLA"
                 )
             }
-            Self::Http { step, status } => write!(f, "{step}: HTTP {status}"),
-            Self::Network { step, source } => write!(f, "{step}: {source}"),
+            Self::Token(e) => write!(f, "getting an access token: {e}"),
+            Self::Http {
+                step, status, code, ..
+            } => match code {
+                Some(code) => write!(f, "{step}: HTTP {status} ({code})"),
+                None => write!(f, "{step}: HTTP {status}"),
+            },
+            Self::Network { step, source, .. } => write!(f, "{step}: {source}"),
             Self::Io(e) => e.fmt(f),
             Self::SignIn(why) => write!(f, "sign-in failed: {why}"),
             Self::UntrustedHost(host) => write!(f, "refused to contact untrusted host {host:?}"),
@@ -72,7 +86,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Network { source, .. } => Some(source.as_ref()),
+            Self::Network { source, .. } | Self::Token(source) => Some(source.as_ref()),
             Self::Io(e) => e.source(),
             _ => None,
         }
@@ -116,12 +130,25 @@ impl ServerError {
 
     /// Whether the request stopped because it was cancelled.
     pub fn is_cancelled(&self) -> bool {
-        self.messages.iter().any(|m| m.code == Some(CANCELLED))
+        self.has_code(CANCELLED)
+    }
+
+    /// Whether the session no longer exists, so that only a new connection can help. The engine ends
+    /// sessions that are idle for long, or when it moves or reloads the model.
+    pub fn is_session_lost(&self) -> bool {
+        self.has_code(SESSION_LOST)
+    }
+
+    fn has_code(&self, code: u32) -> bool {
+        self.messages.iter().any(|m| m.code == Some(code))
     }
 }
 
 /// "The operation was cancelled by the user."
 const CANCELLED: u32 = 0xc11c_000a;
+/// "Either the session does not exist or it has already expired." Also the reply to a request to
+/// end a session.
+const SESSION_LOST: u32 = 0xc10c_000a;
 
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -1,19 +1,32 @@
 //! XMLA over HTTPS.
 
-use super::resolve::{Endpoint, Rest, RestCall, RestReply};
+use super::resolve::{Credential, Endpoint, Rest, RestCall, RestReply};
 use crate::{
-    ConnectOptions, Encoding, Error, Result,
+    Encoding, Error, Result, Retry,
+    reply::Reply,
+    retry::{Repeat, Retrier},
     soap::{Request, XMLA},
-    transport::{RawReply, Route, Transport},
+    transport::{Route, Transport},
     xpress::XpressReader,
 };
-use std::{io::Read, sync::Arc, time::Duration};
-use ureq::{Agent, tls::RootCerts, tls::TlsConfig};
+use chrono::DateTime;
+use serde_json::Value as Json;
+use std::{
+    io::{self, Read},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, SystemTime},
+};
+use ureq::{
+    Agent, Body,
+    http::Response,
+    tls::{RootCerts, TlsConfig},
+};
 
 const USER_AGENT: &str = concat!("xmla-rs/", env!("CARGO_PKG_VERSION"));
 
-pub(super) fn agent(options: &ConnectOptions) -> Agent {
-    let limit = Some(options.network_timeout());
+/// `limit` applies to the wait for a reply and to reading it.
+pub(super) fn agent(limit: Duration) -> Agent {
+    let limit = Some(limit);
     Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
@@ -31,83 +44,222 @@ pub(super) fn agent(options: &ConnectOptions) -> Agent {
         .into()
 }
 
-/// Makes the JSON calls that find an endpoint.
-pub(super) struct UreqRest<'a>(pub(super) &'a Agent);
+/// Makes the JSON calls that find an endpoint and get tokens for it.
+pub(super) struct UreqRest<'a> {
+    agent: &'a Agent,
+    retrier: &'a Retrier,
+    repeat: Repeat,
+}
 
-impl Rest for UreqRest<'_> {
-    fn call(&self, call: &RestCall<'_>) -> Result<RestReply> {
-        let network = |e: ureq::Error| Error::Network {
-            step: call.step,
-            source: e.into(),
-        };
+impl<'a> UreqRest<'a> {
+    pub(super) fn new(agent: &'a Agent, retrier: &'a Retrier, repeat: Repeat) -> Self {
+        Self {
+            agent,
+            retrier,
+            repeat,
+        }
+    }
+
+    fn try_once(&self, call: &RestCall<'_>) -> Result<RestReply> {
+        let network = |e| network(call.step, e);
+        let mut request = ureq::http::Request::builder().uri(call.url);
+        if let Some(value) = call.authorization {
+            request = request.header("Authorization", value);
+        }
         let mut reply = match call.body {
-            Some(body) => {
-                let mut request = self
-                    .0
-                    .post(call.url)
-                    .header("Content-Type", "application/json");
-                if let Some(value) = call.authorization {
-                    request = request.header("Authorization", value);
-                }
-                request.send(body.to_string())
-            }
-            None => {
-                let mut request = self.0.get(call.url);
-                if let Some(value) = call.authorization {
-                    request = request.header("Authorization", value);
-                }
-                request.call()
-            }
+            Some(body) => request
+                .method("POST")
+                .header("Content-Type", "application/json")
+                .body(body.to_string())
+                .map_err(ureq::Error::from)
+                .and_then(|r| self.agent.run(r)),
+            None => request
+                .body(())
+                .map_err(ureq::Error::from)
+                .and_then(|r| self.agent.run(r)),
         }
         .map_err(network)?;
-        let status = reply.status().as_u16();
-        let location = reply
-            .headers()
-            .get("location")
-            .and_then(|v| v.to_str().ok());
-        let location = location.map(str::to_owned);
-        let mut body = serde_json::Value::Null;
-        if reply.status().is_success() {
-            let text = reply
-                .body_mut()
-                .with_config()
-                .limit(1 << 28)
-                .read_to_string();
-            body = serde_json::from_str(&text.map_err(network)?)
-                .map_err(|_| Error::Protocol(format!("{}: the reply is not JSON", call.step)))?;
+        let next = header(&reply, "location").map(str::to_owned);
+        match (reply.status().as_u16(), next) {
+            (200..300, _) => {
+                let body = reply.body_mut().with_config().limit(1 << 28);
+                serde_json::from_str(&body.read_to_string().map_err(network)?)
+                    .map(RestReply::Body)
+                    .map_err(|_| Error::Protocol(format!("{}: the reply is not JSON", call.step)))
+            }
+            (307 | 308, Some(next)) => Ok(RestReply::Moved(next)),
+            _ => {
+                let mut body = vec![];
+                // What arrived before a failure can still explain the refusal.
+                let _ = reply
+                    .body_mut()
+                    .as_reader()
+                    .take(MAX_REFUSAL)
+                    .read_to_end(&mut body);
+                Err(refusal(call.step, &reply, &body))
+            }
         }
-        Ok(RestReply {
-            status,
-            location,
-            body,
-        })
     }
 }
 
+impl Rest for UreqRest<'_> {
+    fn call(&self, call: &RestCall<'_>) -> Result<RestReply> {
+        let mut attempts = self.retrier.start(self.repeat);
+        loop {
+            match self.try_once(call) {
+                Ok(reply) => return Ok(reply),
+                Err(e) => attempts.after(e)?,
+            }
+        }
+    }
+}
+
+/// How much of a refusal to read. The engine's own explanations are about 10 KB.
+const MAX_REFUSAL: u64 = 1 << 20;
+
+fn header<'a>(reply: &'a Response<Body>, name: &str) -> Option<&'a str> {
+    reply.headers().get(name).and_then(|v| v.to_str().ok())
+}
+
+fn refusal(step: &'static str, reply: &Response<Body>, body: &[u8]) -> Error {
+    let json: Json = serde_json::from_slice(body).unwrap_or_default();
+    // The body can hold names and IDs. A short identifier can't.
+    let code = [&json["code"], &json["error"]["code"]]
+        .into_iter()
+        .filter_map(Json::as_str)
+        .find(|c| {
+            (1..=64).contains(&c.len())
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        });
+    Error::Http {
+        step,
+        status: reply.status().as_u16(),
+        code: code.map(str::to_owned),
+        retry_after: header(reply, "retry-after")
+            .and_then(|v| retry_after(v.trim(), SystemTime::now())),
+    }
+}
+
+/// Reads a `Retry-After` header, which holds seconds or a date.
+fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date: SystemTime = DateTime::parse_from_rfc2822(value).ok()?.into();
+    Some(date.duration_since(now).unwrap_or_default())
+}
+
+fn network(step: &'static str, e: ureq::Error) -> Error {
+    use ureq::{Error as E, Timeout};
+    let never_sent = match &e {
+        E::HostNotFound | E::ConnectionFailed | E::ConnectProxyFailed(_) | E::Tls(_) => true,
+        E::Timeout(Timeout::Resolve | Timeout::Connect) => true,
+        E::Io(e) => e.kind() == io::ErrorKind::ConnectionRefused,
+        _ => false,
+    };
+    Error::Network {
+        step,
+        may_have_run: !never_sent,
+        source: e.into(),
+    }
+}
+
+const XMLA_STEP: &str = "XMLA request";
+/// How long before a token expires to replace it.
+const RENEW_EARLY: Duration = Duration::from_secs(120);
+/// The shortest time between two early renewals.
+const RENEW_PAUSE: Duration = Duration::from_secs(30);
+
+/// Gets a new credential.
+pub(super) type Renew = Box<dyn Fn(Repeat) -> Result<Credential> + Send + Sync>;
+
 /// An engine behind an HTTPS address.
-#[derive(Clone)]
-pub(crate) struct HttpRoute {
+pub(crate) struct HttpRoute(Arc<Service>);
+
+struct Service {
     agent: Agent,
-    endpoint: Arc<Endpoint>,
+    endpoint: Endpoint,
+    /// Shared by every transport, so that one renewal serves them all. It isn't locked during a
+    /// renewal, because that runs the caller's code.
+    access: Mutex<Access>,
+    renew: Renew,
+    retrier: Arc<Retrier>,
+}
+
+#[derive(Clone)]
+struct Access {
+    authorization: String,
+    renew_at: Option<SystemTime>,
+}
+
+impl Access {
+    fn new(credential: Credential) -> Self {
+        let soonest = SystemTime::now() + RENEW_PAUSE;
+        Self {
+            authorization: credential.authorization,
+            renew_at: credential
+                .expires
+                .map(|t| t.checked_sub(RENEW_EARLY).unwrap_or(t).max(soonest)),
+        }
+    }
 }
 
 impl HttpRoute {
-    pub(super) fn new(agent: Agent, endpoint: Endpoint) -> Self {
-        Self {
+    pub(super) fn new(
+        agent: Agent,
+        endpoint: Endpoint,
+        credential: Credential,
+        renew: Renew,
+        retrier: Arc<Retrier>,
+    ) -> Self {
+        Self(Arc::new(Service {
             agent,
-            endpoint: Arc::new(endpoint),
-        }
+            endpoint,
+            access: Mutex::new(Access::new(credential)),
+            renew,
+            retrier,
+        }))
     }
 }
 
 impl Route for HttpRoute {
     fn open(&self) -> Result<Box<dyn Transport>> {
-        Ok(Box::new(self.clone()))
+        Ok(Box::new(HttpTransport {
+            service: self.0.clone(),
+            reply: None,
+        }))
     }
 }
 
-impl Transport for HttpRoute {
-    fn send(&mut self, request: &Request) -> Result<RawReply<'_>> {
+impl Service {
+    fn access(&self) -> MutexGuard<'_, Access> {
+        self.access.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn renew(&self, repeat: Repeat) -> Result<String> {
+        let access = Access::new((self.renew)(repeat)?);
+        *self.access() = access.clone();
+        Ok(access.authorization)
+    }
+
+    /// Returns the current credential, replacing it first if it is about to expire.
+    fn authorization(&self) -> String {
+        let now = SystemTime::now();
+        let current = {
+            let mut access = self.access();
+            let is_due = access.renew_at.is_some_and(|t| t <= now);
+            if !is_due {
+                return access.authorization.clone();
+            }
+            access.renew_at = Some(now + RENEW_PAUSE);
+            access.authorization.clone()
+        };
+        // The current one still works, so a failure matters only once the service refuses it.
+        self.renew(Repeat::Never).unwrap_or(current)
+    }
+
+    fn post(&self, request: &Request, authorization: &str) -> Result<Response<Body>> {
         let flags = match request.encoding {
             Encoding::Plain => "0,0,0,0,0",
             Encoding::Xpress => "1,0,0,0,1",
@@ -115,7 +267,7 @@ impl Transport for HttpRoute {
         let mut post = self
             .agent
             .post(&self.endpoint.url)
-            .header("Authorization", &self.endpoint.authorization)
+            .header("Authorization", authorization)
             .header("Content-Type", "text/xml")
             .header(
                 "SOAPAction",
@@ -126,42 +278,135 @@ impl Transport for HttpRoute {
         for (name, value) in &self.endpoint.headers {
             post = post.header(*name, value);
         }
-        let reply = post.send(&request.envelope).map_err(|e| Error::Network {
-            step: "XMLA request",
-            source: e.into(),
-        })?;
-        let status = Some(reply.status().as_u16());
-        let content_type = reply
-            .headers()
-            .get("content-type")
-            .and_then(|v| v.to_str().ok());
-        let is_compressed = content_type.is_some_and(|t| t.contains("xpress"));
-        let body = reply.into_body().into_reader();
-        let body: Box<dyn Read> = if is_compressed {
-            Box::new(XpressReader::new(body))
-        } else {
-            Box::new(body)
+        let mut reply = post
+            .send(&request.envelope)
+            .map_err(|e| network(XMLA_STEP, e))?;
+        let status = reply.status().as_u16();
+        if (200..300).contains(&status) {
+            return Ok(reply);
+        }
+        let mut body = vec![];
+        let is_compressed = is_compressed(&reply);
+        // What arrived before a failure can still explain the refusal.
+        let _ = decoded(is_compressed, reply.body_mut().as_reader())
+            .take(MAX_REFUSAL)
+            .read_to_end(&mut body);
+        Err(match Reply::read(&body[..]) {
+            // The engine explains more than a status does, unless the request never reached it.
+            Err(Error::Server(e)) if !matches!(status, 429 | 502..=504) => Error::Server(e),
+            _ => refusal(XMLA_STEP, &reply, &body),
+        })
+    }
+}
+
+struct HttpTransport {
+    service: Arc<Service>,
+    reply: Option<Response<Body>>,
+}
+
+impl Transport for HttpTransport {
+    fn send(&mut self, request: &Request) -> Result<()> {
+        self.reply = None;
+        let service = &*self.service;
+        let call = service.retrier.start(Repeat::Never);
+        let used = service.authorization();
+        let reply = match service.post(request, &used) {
+            Err(cause @ Error::Http { status: 401, .. }) => {
+                // Another transport may have renewed it in the meantime.
+                let current = service.access().authorization.clone();
+                let new = match current == used {
+                    true => service.renew(Repeat::Always)?,
+                    false => current,
+                };
+                if call.is_cancelled() {
+                    return Err(cause);
+                }
+                service.retrier.report(&Retry {
+                    cause,
+                    delay: Duration::ZERO,
+                    may_have_run: false,
+                });
+                service.post(request, &new)
+            }
+            other => other,
         };
-        Ok(RawReply { status, body })
+        self.reply = Some(reply?);
+        Ok(())
+    }
+
+    fn reply(&mut self) -> Result<Box<dyn Read + '_>> {
+        let reply = self.reply.take();
+        let reply = reply.ok_or_else(|| Error::Protocol("there is no reply to read".into()))?;
+        let is_compressed = is_compressed(&reply);
+        Ok(decoded(
+            is_compressed,
+            NetworkReader(reply.into_body().into_reader()),
+        ))
+    }
+}
+
+fn is_compressed(reply: &Response<Body>) -> bool {
+    header(reply, "content-type").is_some_and(|t| t.contains("xpress"))
+}
+
+fn decoded<'a>(is_compressed: bool, body: impl Read + 'a) -> Box<dyn Read + 'a> {
+    match is_compressed {
+        true => Box::new(XpressReader::new(body)),
+        false => Box::new(body),
+    }
+}
+
+/// Tells failures of the network from other I/O errors.
+struct NetworkReader<R>(R);
+
+impl<R: Read> Read for NetworkReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf).map_err(|e| {
+            let error = Error::Network {
+                step: XMLA_STEP,
+                // The engine has started to answer.
+                may_have_run: true,
+                source: ureq::Error::from(e).into(),
+            };
+            error.into()
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AccessToken, Connection, Value};
+    use crate::{AccessToken, ConnectOptions, Connection, DiscoverRequest, Value};
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
-        sync::mpsc::{Receiver, channel},
+        sync::{
+            OnceLock,
+            mpsc::{Receiver, channel},
+        },
         thread,
+        time::Instant,
     };
 
-    /// One canned HTTP reply.
-    struct Canned(u16, &'static str, Vec<u8>);
+    /// What the server does with one request.
+    enum Act {
+        /// Sends a status, header lines and a body.
+        Reply(u16, &'static str, Vec<u8>),
+        /// Closes the connection without a reply.
+        HangUp,
+        /// Closes the connection halfway through a good reply.
+        CutOff,
+    }
+    use Act::{CutOff, HangUp, Reply};
 
-    fn xml(body: &str) -> Canned {
-        Canned(200, "text/xml", envelope(body))
+    const XML: &str = "Content-Type: text/xml";
+    const JSON: &str = "Content-Type: application/json";
+    const EMPTY: &str = "<return><root/></return>";
+    const ONE: &str = "<return><root><schema><complexType name=\"row\"><element name=\"n\" \
+        type=\"long\"/></complexType></schema><row><n>1</n></row></root></return>";
+
+    fn xml(body: &str) -> Act {
+        Reply(200, XML, envelope(body))
     }
 
     fn envelope(body: &str) -> Vec<u8> {
@@ -171,62 +416,138 @@ mod tests {
         .into_bytes()
     }
 
-    const EMPTY: &str = "<return><root/></return>";
-    const ONE: &str = "<return><root><schema><complexType name=\"row\"><element name=\"n\" \
-        type=\"long\"/></complexType></schema><row><n>1</n></row></root></return>";
-
-    /// Answers one request per connection and passes on what it received, headers in lower case.
-    fn serve(replies: Vec<Canned>) -> (HttpRoute, Receiver<(String, String)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/xmla", listener.local_addr().unwrap());
-        let (sender, received) = channel();
-        thread::spawn(move || {
-            for Canned(status, kind, body) in replies {
-                let mut stream = BufReader::new(listener.accept().unwrap().0);
-                let (mut head, mut len) = (String::new(), 0);
-                loop {
-                    let mut line = String::new();
-                    stream.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    let (name, rest) = line.split_once(':').unwrap_or((&line, ""));
-                    let name = name.to_lowercase();
-                    if name == "content-length" {
-                        len = rest.trim().parse().unwrap();
-                    }
-                    head.push_str(&format!("{name}:{rest}"));
-                }
-                let mut request = vec![0; len];
-                stream.read_exact(&mut request).unwrap();
-                sender
-                    .send((head, String::from_utf8(request).unwrap()))
-                    .unwrap();
-                let head = format!(
-                    "HTTP/1.1 {status} X\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
-                     Connection: close\r\n\r\n",
-                    body.len()
-                );
-                let stream = stream.get_mut();
-                stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(&body).unwrap();
-            }
-        });
-        let endpoint = Endpoint {
-            url,
-            authorization: "Scheme secret".into(),
-            headers: vec![("x-extra", "value".into())],
-        };
-        let route = HttpRoute::new(agent(&ConnectOptions::default()), endpoint);
-        (route, received)
+    /// A connection to a server that handles one request per connection.
+    struct Fake {
+        route: HttpRoute,
+        options: ConnectOptions,
+        /// The headers, in lower case, and body of each request.
+        received: Receiver<(String, String)>,
+        retries: Receiver<Retry>,
     }
 
-    fn connect(route: HttpRoute) -> Result<Connection> {
-        Connection::open(
-            Arc::new(route),
-            Some("Model".into()),
-            &ConnectOptions::default(),
-        )
+    impl Fake {
+        fn new(acts: Vec<Act>) -> Self {
+            Self::with(acts, ConnectOptions::default(), |_| {
+                panic!("an unexpected renewal")
+            })
+        }
+
+        fn with(
+            acts: Vec<Act>,
+            options: ConnectOptions,
+            renew: impl Fn(Repeat) -> Result<Credential> + Send + Sync + 'static,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/xmla", listener.local_addr().unwrap());
+            let (sender, received) = channel();
+            thread::spawn(move || {
+                for act in acts {
+                    let mut stream = BufReader::new(listener.accept().unwrap().0);
+                    sender.send(read_request(&mut stream)).unwrap();
+                    let (status, headers, body, sent) = match act {
+                        HangUp => continue,
+                        CutOff => (200, XML, envelope(ONE), 150),
+                        Reply(status, headers, body) => (status, headers, body, usize::MAX),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} X\r\n{headers}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let stream = stream.get_mut();
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(&body[..sent.min(body.len())]).unwrap();
+                }
+            });
+            let endpoint = Endpoint {
+                url,
+                headers: vec![("x-extra", "value".into())],
+                token_request: Json::Null,
+            };
+            let (sender, retries) = channel();
+            let options = options.on_retry(move |r| {
+                let cause = match &r.cause {
+                    Error::Http { status, .. } => status.to_string(),
+                    _ => "network".into(),
+                };
+                let _ = sender.send(Retry {
+                    cause: Error::Protocol(cause),
+                    ..*r
+                });
+            });
+            Self {
+                route: HttpRoute::new(
+                    agent(Duration::from_secs(60)),
+                    endpoint,
+                    credential("old"),
+                    Box::new(renew),
+                    Retrier::new(&options),
+                ),
+                options,
+                received,
+                retries,
+            }
+        }
+
+        fn connect(&self) -> Result<Connection> {
+            Connection::open(
+                Arc::new(HttpRoute(self.route.0.clone())),
+                Some("Model".into()),
+                &self.options,
+                self.route.0.retrier.clone(),
+            )
+        }
+
+        /// The cause, the delay in seconds and whether the request may have run.
+        fn retries(&self) -> Vec<(String, u64, bool)> {
+            self.retries
+                .try_iter()
+                .map(|r| {
+                    let Error::Protocol(cause) = r.cause else {
+                        unreachable!()
+                    };
+                    (cause, r.delay.as_secs(), r.may_have_run)
+                })
+                .collect()
+        }
+
+        /// The `Authorization` header of each request.
+        fn authorizations(&self) -> Vec<String> {
+            self.received
+                .try_iter()
+                .map(|(head, _)| {
+                    let (_, rest) = head.split_once("authorization: Scheme ").unwrap();
+                    rest.lines().next().unwrap().to_owned()
+                })
+                .collect()
+        }
+    }
+
+    fn read_request(stream: &mut impl BufRead) -> (String, String) {
+        let (mut head, mut len) = (String::new(), 0);
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            let (name, rest) = line.split_once(':').unwrap_or((&line, ""));
+            let name = name.to_lowercase();
+            if name == "content-length" {
+                len = rest.trim().parse().unwrap();
+            }
+            head.push_str(&format!("{name}:{rest}"));
+        }
+        let mut body = vec![0; len];
+        stream.read_exact(&mut body).unwrap();
+        (head, String::from_utf8(body).unwrap())
+    }
+
+    fn credential(name: &str) -> Credential {
+        Credential {
+            authorization: format!("Scheme {name}"),
+            expires: None,
+        }
     }
 
     #[test]
@@ -235,22 +556,22 @@ mod tests {
         let size = (one.len() as u32).to_le_bytes();
         let stored = [&size[..], &size, &one].concat();
         let ended = "<Fault><detail><Error ErrorCode=\"3238789130\" Description=\"ended\"/></detail></Fault>";
-        let (route, received) = serve(vec![
+        let fake = Fake::new(vec![
             xml(EMPTY),
-            Canned(200, "application/xml+xpress", stored),
+            Reply(200, "Content-Type: application/xml+xpress", stored),
             xml(EMPTY),
             xml(ended),
         ]);
-        let mut connection = connect(route).unwrap();
+        let mut connection = fake.connect().unwrap();
         let result = connection.query("EVALUATE {1}").unwrap();
         assert_eq!(result.rowsets[0].rows, [[Value::Integer(1)]]);
         connection.canceller().cancel().unwrap();
         connection.close().unwrap();
 
-        let (head, begin) = received.recv().unwrap();
+        let (head, begin) = fake.received.recv().unwrap();
         for line in [
             "post /xmla http/1.1",
-            "authorization: Scheme secret\r\n",
+            "authorization: Scheme old\r\n",
             "x-extra: value\r\n",
             "soapaction: \"urn:schemas-microsoft-com:xml-analysis:Execute\"\r\n",
         ] {
@@ -258,7 +579,7 @@ mod tests {
         }
         assert!(begin.contains("<BeginSession "));
         for expected in ["EVALUATE {1}", "<Cancel ", "<EndSession "] {
-            let (_, request) = received.recv().unwrap();
+            let (_, request) = fake.received.recv().unwrap();
             assert!(request.contains(expected), "{expected}");
             assert!(request.contains("SessionId=\"S1\""), "{expected}");
         }
@@ -267,25 +588,228 @@ mod tests {
     #[test]
     fn the_engines_explanation_wins_over_the_status() {
         let fault = "<Fault><faultcode>X.0x1</faultcode><faultstring>why</faultstring></Fault>";
-        let (route, _received) = serve(vec![Canned(500, "text/xml", envelope(fault))]);
-        assert!(matches!(connect(route), Err(Error::Server(e)) if e.messages[0].text == "why"));
+        let fake = Fake::new(vec![Reply(500, XML, envelope(fault))]);
+        assert!(matches!(fake.connect(), Err(Error::Server(e)) if e.messages[0].text == "why"));
 
         // Even a readable body can't turn a refusal into a success.
-        for body in [b"Unauthorized".to_vec(), envelope(EMPTY)] {
-            let (route, _received) = serve(vec![Canned(401, "text/html", body)]);
+        for body in [b"Forbidden".to_vec(), envelope(EMPTY)] {
+            let fake = Fake::new(vec![Reply(403, XML, body)]);
             assert!(matches!(
-                connect(route),
-                Err(Error::Http { status: 401, .. })
+                fake.connect(),
+                Err(Error::Http { status: 403, .. })
             ));
         }
     }
 
     #[test]
-    fn a_broken_connection_is_an_error() {
+    fn an_incomplete_reply_is_an_error() {
         let mut reply = envelope(ONE);
         reply.truncate(reply.len() - 20);
-        let (route, _received) = serve(vec![Canned(200, "text/xml", reply)]);
-        assert!(matches!(connect(route), Err(Error::Protocol(_))));
+        let fake = Fake::new(vec![Reply(200, XML, reply)]);
+        assert!(matches!(fake.connect(), Err(Error::Protocol(_))));
+    }
+
+    #[test]
+    fn throttled_requests_are_sent_again() {
+        let throttled = "Retry-After: 2";
+        let fake = Fake::new(vec![
+            xml(EMPTY),
+            Reply(429, throttled, vec![]),
+            xml(ONE),
+            // More than the driver may wait.
+            Reply(
+                429,
+                "Retry-After: 3600",
+                br#"{"code":"Busy","message":"private"}"#.to_vec(),
+            ),
+        ]);
+        let mut connection = fake.connect().unwrap();
+        let start = Instant::now();
+        assert!(connection.query("EVALUATE {1}").is_ok());
+        assert!(start.elapsed() >= Duration::from_secs(2));
+        assert_eq!(fake.retries(), [("429".to_owned(), 2, false)]);
+
+        let error = connection.query("EVALUATE {1}").unwrap_err();
+        assert_eq!(error.to_string(), "XMLA request: HTTP 429 (Busy)");
+        let hour = Duration::from_secs(3600);
+        assert!(matches!(error, Error::Http { retry_after: Some(t), .. } if t == hour));
+        assert!(fake.retries().is_empty());
+    }
+
+    #[test]
+    fn a_dropped_query_is_repeated_only_on_request() {
+        for broken in [|| HangUp, || CutOff, || Reply(503, XML, vec![])] {
+            let fake = Fake::new(vec![xml(EMPTY), broken()]);
+            let error = fake.connect().unwrap().query("EVALUATE {1}").unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::Network {
+                        may_have_run: true,
+                        ..
+                    } | Error::Http { status: 503, .. }
+                ),
+                "{error:?}"
+            );
+            assert_eq!(fake.received.try_iter().count(), 2);
+            assert!(fake.retries().is_empty());
+
+            let options = ConnectOptions::default().repeat_queries(true);
+            let fake = Fake::with(
+                vec![xml(EMPTY), broken(), xml(ONE)],
+                options,
+                |_| unreachable!(),
+            );
+            let result = fake.connect().unwrap().query("EVALUATE {1}").unwrap();
+            assert_eq!(result.rowsets[0].rows, [[Value::Integer(1)]]);
+            assert!(matches!(&fake.retries()[..], [(_, 1, true)]));
+        }
+    }
+
+    #[test]
+    fn requests_that_change_nothing_are_repeated() {
+        let fake = Fake::new(vec![HangUp, xml(EMPTY), CutOff, xml(ONE), HangUp]);
+        let mut connection = fake.connect().unwrap();
+        let rowset = connection.discover(&DiscoverRequest::new("X")).unwrap();
+        assert_eq!(rowset.rows.len(), 1);
+        assert_eq!(fake.retries().len(), 2);
+        // A late cancel could stop the next request.
+        assert!(connection.canceller().cancel().is_err());
+        assert!(fake.retries().is_empty());
+    }
+
+    #[test]
+    fn a_query_that_never_left_is_sent_again() {
+        let options = ConnectOptions::default().retry_time(Duration::from_secs(1));
+        let fake = Fake::with(vec![xml(EMPTY)], options, |_| unreachable!());
+        let mut connection = fake.connect().unwrap();
+        // The server is gone once it has answered.
+        thread::sleep(Duration::from_millis(100));
+        let error = connection.query("EVALUATE {1}").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Network {
+                    may_have_run: false,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(fake.retries(), [("network".to_owned(), 1, false)]);
+    }
+
+    #[test]
+    fn a_refused_token_is_replaced_once() {
+        let refused = || Reply(401, JSON, b"{}".to_vec());
+        // This is not a retry that `retry_time` can turn off.
+        let options = ConnectOptions::default().retry_time(Duration::ZERO);
+        let acts = vec![xml(EMPTY), refused(), xml(ONE), refused(), refused()];
+        let fake = Fake::with(acts, options, |repeat| {
+            assert_eq!(repeat, Repeat::Always);
+            Ok(credential("new"))
+        });
+        let mut connection = fake.connect().unwrap();
+        assert!(connection.query("EVALUATE {1}").is_ok());
+        assert_eq!(fake.authorizations(), ["old", "old", "new"]);
+        assert_eq!(fake.retries(), [("401".to_owned(), 0, false)]);
+
+        let error = connection.query("EVALUATE {1}").unwrap_err();
+        assert!(matches!(error, Error::Http { status: 401, .. }));
+    }
+
+    #[test]
+    fn a_failed_renewal_is_the_error() {
+        let acts = vec![Reply(401, JSON, vec![])];
+        let fake = Fake::with(acts, ConnectOptions::default(), |_| {
+            Err(Error::Token("signed out".into()))
+        });
+        let error = fake.connect().err().unwrap();
+        assert_eq!(error.to_string(), "getting an access token: signed out");
+        assert!(fake.retries().is_empty());
+    }
+
+    #[test]
+    fn tokens_are_replaced_before_they_expire() {
+        let renewals = Arc::new(Mutex::new(vec![Ok("new"), Err(())]));
+        let acts = vec![xml(EMPTY), xml(ONE), xml(ONE), xml(ONE)];
+        let fake = Fake::with(acts, ConnectOptions::default(), move |repeat| {
+            assert_eq!(repeat, Repeat::Never);
+            match renewals.lock().unwrap().pop().expect("too many renewals") {
+                Ok(name) => Ok(credential(name)),
+                Err(()) => Err(Error::Token("not now".into())),
+            }
+        });
+        let expire = || fake.route.0.access().renew_at = Some(SystemTime::UNIX_EPOCH);
+        expire();
+        let mut connection = fake.connect().unwrap();
+        // The failed renewal isn't repeated at once.
+        assert!(connection.query("EVALUATE {1}").is_ok());
+        expire();
+        assert!(connection.query("EVALUATE {1}").is_ok());
+        assert!(connection.query("EVALUATE {1}").is_ok());
+        assert_eq!(fake.authorizations(), ["old", "old", "new", "new"]);
+    }
+
+    #[test]
+    fn cancelling_stops_a_retry() {
+        let canceller: Arc<OnceLock<crate::Canceller>> = Arc::default();
+        let cancel = canceller.clone();
+        let acts = vec![
+            xml(EMPTY),
+            Reply(429, "Retry-After: 30", vec![]),
+            xml(EMPTY),
+        ];
+        let mut fake = Fake::new(acts);
+        fake.options = fake
+            .options
+            .clone()
+            .on_retry(move |_| cancel.get().unwrap().cancel().unwrap());
+        let service = Arc::get_mut(&mut fake.route.0).unwrap();
+        service.retrier = Retrier::new(&fake.options);
+        let mut connection = fake.connect().unwrap();
+        canceller.set(connection.canceller()).ok().unwrap();
+        let start = Instant::now();
+        let error = connection.query("EVALUATE {1}").unwrap_err();
+        assert!(matches!(error, Error::Http { status: 429, .. }));
+        assert!(start.elapsed() < Duration::from_secs(20));
+        assert_eq!(fake.received.try_iter().count(), 3);
+    }
+
+    #[test]
+    fn calls_for_tokens_are_repeated_too() {
+        let fake = Fake::new(vec![
+            Reply(429, JSON, vec![]),
+            HangUp,
+            Reply(200, JSON, br#"{"Token":"t"}"#.to_vec()),
+            Reply(403, JSON, br#"{"error":{"code":"no \"quotes\""}}"#.to_vec()),
+        ]);
+        let agent = agent(Duration::from_secs(60));
+        let rest = UreqRest::new(&agent, &fake.route.0.retrier, Repeat::Always);
+        let body = Json::Null;
+        let call = RestCall {
+            step: "a call",
+            url: &fake.route.0.endpoint.url,
+            authorization: None,
+            body: Some(&body),
+        };
+        let RestReply::Body(reply) = rest.call(&call).unwrap() else {
+            panic!("moved")
+        };
+        assert_eq!(reply["Token"], "t");
+        assert_eq!(fake.retries().len(), 2);
+        let error = rest.call(&call).err().unwrap();
+        assert_eq!(error.to_string(), "a call: HTTP 403");
+    }
+
+    #[test]
+    fn retry_after_can_be_a_date() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_445_412_470);
+        let read = |value| retry_after(value, now).map(|d| d.as_secs());
+        assert_eq!(read("Wed, 21 Oct 2015 07:28:00 GMT"), Some(10));
+        assert_eq!(read("Wed, 21 Oct 2015 07:27:00 GMT"), Some(0));
+        assert_eq!(read("120"), Some(120));
+        assert_eq!(read("soon"), None);
     }
 
     #[test]

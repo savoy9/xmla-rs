@@ -3,13 +3,18 @@
 //! They only read, and no query needs the model's data. Failure messages can contain metadata from
 //! the target, so don't paste them into a public place.
 
+use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde_json::{Value as Json, json};
 use std::{
     env,
     io::Write,
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use xmla_rs::{
     AccessToken, ColumnType, ConnectOptions, Connection, DiscoverRequest, Encoding, Error, Rowset,
@@ -86,12 +91,10 @@ impl Target {
     }
 
     fn connect(&self, encoding: Encoding) -> Connection {
-        let options = ConnectOptions::default()
-            .encoding(encoding)
-            .application_name("xmla-rs live tests");
+        let options = options().encoding(encoding);
         match self {
             Self::Service { workspace, model } => {
-                Connection::service(workspace, model, AccessToken::new(token()), &options)
+                Connection::service(workspace, model, az_token, &options)
             }
             Self::Desktop { port } => connect_desktop(*port, &options),
         }
@@ -128,6 +131,17 @@ impl Target {
         assert!(output.status.success(), "adomd-dump failed");
         serde_json::from_slice(&output.stdout).expect("JSON from adomd-dump")
     }
+}
+
+fn options() -> ConnectOptions {
+    ConnectOptions::default()
+        .timeout(Duration::from_secs(60))
+        .application_name("xmla-rs live tests")
+        .on_retry(|r| println!("retry in {:?}: {}", r.delay, r.cause))
+}
+
+fn az_token() -> Result<AccessToken, String> {
+    Ok(AccessToken::new(token()))
 }
 
 #[cfg(windows)]
@@ -322,6 +336,58 @@ fn cancel(target: &Target) {
         [[Value::Integer(2)]]
     );
     connection.close().unwrap();
+}
+
+/// Reads the `exp` claim of a token.
+fn expiry(token: &str) -> SystemTime {
+    let claims = token.split('.').nth(1).expect("a JWT");
+    let claims = BASE64_URL_SAFE_NO_PAD.decode(claims).unwrap();
+    let claims: Json = serde_json::from_slice(&claims).unwrap();
+    SystemTime::UNIX_EPOCH + Duration::from_secs(claims["exp"].as_u64().unwrap())
+}
+
+/// Keeps one session in use, and another idle, until the token they started with is refused.
+#[test]
+#[ignore = "needs a service target, and takes up to 90 minutes"]
+fn outlives_its_first_token() {
+    let workspace = variable("XMLA_RS_TEST_WORKSPACE");
+    let model = variable("XMLA_RS_TEST_MODEL");
+    let first = token();
+    let expires = expiry(&first);
+    let asked = Arc::new(AtomicU32::new(0));
+    let connect = || {
+        let (first, asked) = (first.clone(), asked.clone());
+        let tokens = move || match asked.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => Ok(AccessToken::new(&*first)),
+            _ => az_token(),
+        };
+        Connection::service(&workspace, &model, tokens, &options()).unwrap()
+    };
+    let mut busy = connect();
+    let mut idle = connect();
+    let one = [[Value::Integer(1)]];
+    // Services usually accept a token for up to five minutes too long.
+    let end = expires + Duration::from_secs(360);
+    loop {
+        let result = busy.query("EVALUATE {1}").unwrap();
+        assert_eq!(result.rowsets[0].rows, one);
+        let left = expires.duration_since(SystemTime::now());
+        let asked = asked.load(Ordering::Relaxed);
+        println!("first token: {left:?} left; tokens asked for: {asked}");
+        if SystemTime::now() > end {
+            break;
+        }
+        thread::sleep(Duration::from_secs(60));
+    }
+    assert!(asked.load(Ordering::Relaxed) > 2, "no renewal");
+    let stale = Connection::service(&workspace, &model, AccessToken::new(first), &options());
+    let Err(e @ Error::Http { .. }) = stale else {
+        panic!("the first token still works")
+    };
+    println!("the first token now gives: {e}");
+    let result = busy.query("EVALUATE {1}").unwrap();
+    assert_eq!(result.rowsets[0].rows, one);
+    println!("idle session: {:?}", idle.query("EVALUATE {1}").map(|_| ()));
 }
 
 /// Reads every rowset the engine lists. The engine may refuse one, but the driver must be able to

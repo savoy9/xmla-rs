@@ -18,9 +18,11 @@ What works on both targets:
 - Cancelling a running query from another thread
 - Any Discover request, returned as typed rows
 - Plain and compressed replies
+- Connections that outlive their first access token
+- Retries when the service is throttling or a connection drops
 
-Typed metadata readers, traces, token renewal, retries and streamed results come
-later. Today a result is held in memory.
+Typed metadata readers, traces and streamed results come later. Today a result is
+held in memory.
 
 The driver returns rows, rowsets and events. It does not interpret DAX or
 models; that belongs to the caller.
@@ -33,7 +35,7 @@ use xmla_rs::{AccessToken, ConnectOptions, Connection, DiscoverRequest, Error};
 let mut connection = Connection::service(
     "powerbi://api.powerbi.com/v1.0/myorg/My workspace",
     "My model",
-    AccessToken::new(token),
+    || get_token().map(AccessToken::new),
     &ConnectOptions::default(),
 )?;
 
@@ -47,8 +49,9 @@ let tables = connection.discover(&DiscoverRequest::new("TMSCHEMA_TABLES"))?;
 connection.close()?;
 ```
 
-You supply the Entra token, for the resource
-`https://analysis.windows.net/powerbi/api`. For Desktop,
+You supply a function that returns an Entra token for the resource
+`https://analysis.windows.net/powerbi/api`. The driver calls it again before the
+last token expires. For Desktop,
 `find_desktop_instances()` returns the ports of running copies and
 `Connection::desktop(port, &options)` signs in as the current Windows user.
 
@@ -58,6 +61,20 @@ You supply the Entra token, for the resource
 cargo run --example xmla -- desktops
 cargo run --example xmla -- desktop 12345 query "EVALUATE {1}"
 ```
+
+### Retries
+
+On the service, the driver sends a request again when the service is throttling,
+can't be reached, or drops the connection. It waits up to a minute in total;
+`retry_time` changes that, and `on_retry` tells you about each one.
+
+A query whose connection dropped may already have run, and the driver can't tell a
+query from a command that changes something. So it returns the error, unless you
+allow a second run with `repeat_queries(true)`. Discover requests are always safe to
+repeat.
+
+A session can still end early, for example when the engine moves the model. Then
+`ServerError::is_session_lost()` is true and you need a new connection.
 
 ## Risks to know about
 

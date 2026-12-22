@@ -23,7 +23,9 @@ request: query <dax>
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut options = ConnectOptions::default().application_name("xmla-rs example");
+    let mut options = ConnectOptions::default()
+        .application_name("xmla-rs example")
+        .on_retry(|r| eprintln!("{}; trying again in {:?}", r.cause, r.delay));
     if env::var_os("XMLA_PLAIN").is_some() {
         options = options.encoding(Encoding::Plain);
     }
@@ -31,7 +33,7 @@ fn main() -> Result<()> {
         ["desktops"] => list_desktops(),
         ["desktop", port, request @ ..] => run(connect_desktop(port, &options)?, request),
         ["service", workspace, model, request @ ..] => run(
-            Connection::service(workspace, model, az_token()?, &options)?,
+            Connection::service(workspace, model, az_token, &options)?,
             request,
         ),
         _ => Err(USAGE.into()),
@@ -84,7 +86,7 @@ fn show(value: &Value) -> String {
 }
 
 /// Reads a token from the Azure CLI, which keeps it out of the command line and off the disk.
-fn az_token() -> Result<AccessToken> {
+fn az_token() -> std::result::Result<AccessToken, Box<dyn Error + Send + Sync>> {
     const ARGS: [&str; 8] = [
         "account",
         "get-access-token",

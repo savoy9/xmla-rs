@@ -1,6 +1,7 @@
 //! Connection settings.
 
-use std::{fmt, time::Duration};
+use crate::Retry;
+use std::{fmt, sync::Arc, time::Duration};
 
 /// How replies are encoded on the wire. Results are the same either way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,15 +20,31 @@ pub struct ConnectOptions {
     pub(crate) encoding: Encoding,
     pub(crate) timeout: Duration,
     pub(crate) application_name: Option<String>,
+    pub(crate) retry_time: Duration,
+    pub(crate) repeat_queries: bool,
+    pub(crate) on_retry: Option<OnRetry>,
+}
+
+#[derive(Clone)]
+pub(crate) struct OnRetry(pub(crate) Arc<dyn Fn(&Retry) + Send + Sync>);
+
+impl fmt::Debug for OnRetry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OnRetry(..)")
+    }
 }
 
 impl Default for ConnectOptions {
-    /// Compressed replies, a 10 minute timeout and no application name.
+    /// Compressed replies, a 10 minute timeout, no application name, up to a minute of waiting to
+    /// retry, and no repeated queries.
     fn default() -> Self {
         Self {
             encoding: Encoding::default(),
             timeout: Duration::from_secs(600),
             application_name: None,
+            retry_time: Duration::from_secs(60),
+            repeat_queries: false,
+            on_retry: None,
         }
     }
 }
@@ -55,6 +72,38 @@ impl ConnectOptions {
         self
     }
 
+    /// Sets how long one call may wait, in total, before sending a request to the service again.
+    /// Zero turns retries off.
+    ///
+    /// The driver tries again when the service is throttling, when it can't be reached, and when a
+    /// connection drops. If the service asks for a longer wait than this, the call fails at once
+    /// and the error says how long to wait.
+    ///
+    /// A request that may already have run is sent again only if that does no harm. That is true of
+    /// Discover requests and starting a session. For queries, see
+    /// [`repeat_queries`](Self::repeat_queries).
+    #[must_use]
+    pub fn retry_time(mut self, time: Duration) -> Self {
+        self.retry_time = time;
+        self
+    }
+
+    /// Allows [`query`](crate::Connection::query) to send its text again after a dropped connection,
+    /// when the engine may already have run it. Turn this on only if every text you pass is a query
+    /// that changes nothing.
+    #[must_use]
+    pub fn repeat_queries(mut self, allow: bool) -> Self {
+        self.repeat_queries = allow;
+        self
+    }
+
+    /// Calls a function before each retry, including those made while connecting.
+    #[must_use]
+    pub fn on_retry(mut self, callback: impl Fn(&Retry) + Send + Sync + 'static) -> Self {
+        self.on_retry = Some(OnRetry(Arc::new(callback)));
+        self
+    }
+
     /// The engine reads zero as "no limit", so the shortest timeout is one second.
     pub(crate) fn timeout_seconds(&self) -> u64 {
         let whole = self.timeout.as_secs();
@@ -64,29 +113,5 @@ impl ConnectOptions {
     /// How long to wait on the network before giving up.
     pub(crate) fn network_timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_seconds().saturating_add(60))
-    }
-}
-
-/// A Microsoft Entra access token for `https://analysis.windows.net/powerbi/api`.
-///
-/// Its `Debug` output hides the token.
-#[derive(Clone)]
-pub struct AccessToken(String);
-
-impl AccessToken {
-    /// Wraps a token, without the `Bearer` prefix.
-    pub fn new(token: impl Into<String>) -> Self {
-        Self(token.into())
-    }
-
-    /// The value of an `Authorization` header.
-    pub(crate) fn header(&self, scheme: &str) -> String {
-        format!("{scheme} {}", self.0.trim())
-    }
-}
-
-impl fmt::Debug for AccessToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("AccessToken(..)")
     }
 }
