@@ -17,12 +17,13 @@ What works on both targets:
 - Errors with a code, a line and a column
 - Cancelling a running query from another thread
 - Any Discover request, returned as typed rows
+- Tables, columns, measures and other model metadata as Rust structs
 - Plain and compressed replies
 - Results of any size, read row by row as they arrive
 - Connections that outlive their first access token
 - Retries when the service is throttling or a connection drops
 
-Typed metadata readers and traces come later.
+Traces come later.
 
 The driver returns rows, rowsets and events. It does not interpret DAX or
 models; that belongs to the caller.
@@ -45,7 +46,7 @@ match connection.query("EVALUATE ROW(\"answer\", 42)") {
     Err(e) => return Err(e),
 }
 
-let tables = connection.discover(&DiscoverRequest::new("TMSCHEMA_TABLES"))?;
+let keywords = connection.discover(&DiscoverRequest::new("DISCOVER_KEYWORDS"))?;
 connection.close()?;
 ```
 
@@ -61,6 +62,25 @@ last token expires. For Desktop,
 cargo run --example xmla -- desktops
 cargo run --example xmla -- desktop 12345 query "EVALUATE {1}"
 ```
+
+### Model metadata
+
+`metadata` reads a `TMSCHEMA` rowset into structs. Kinds, states and references to
+other objects stay as the engine's numbers.
+
+```rust
+use xmla_rs::tmschema::{Function, Table};
+
+let tables = connection.metadata::<Table>()?;
+let functions = match connection.metadata::<Function>() {
+    // The model's compatibility level is too low to have functions.
+    Err(Error::Server(e)) if e.is_unavailable() => Vec::new(),
+    result => result?,
+};
+```
+
+The [`tmschema`](src/tmschema.rs) module lists what it covers. Use `discover` for the
+rest.
 
 ### Large results
 

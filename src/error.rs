@@ -135,6 +135,12 @@ impl ServerError {
         self.has_code(SESSION_LOST)
     }
 
+    /// Whether the engine's edition or the model's compatibility level lacks what was asked for. For
+    /// example, a model below level 1702 has no functions to list.
+    pub fn is_unavailable(&self) -> bool {
+        self.has_code(UNAVAILABLE)
+    }
+
     fn has_code(&self, code: u32) -> bool {
         self.messages.iter().any(|m| m.code == Some(code))
     }
@@ -145,6 +151,8 @@ const CANCELLED: u32 = 0xc11c_000a;
 /// "Either the session does not exist or it has already expired." Also the reply to a request to
 /// end a session.
 const SESSION_LOST: u32 = 0xc10c_000a;
+/// "... unavailable in the current edition of the server or the compatibility level of the database."
+const UNAVAILABLE: u32 = 0xc142_0029;
 
 impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
