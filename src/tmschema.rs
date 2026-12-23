@@ -551,7 +551,12 @@ mod tests {
             r#"<Envelope><Body><root><schema><complexType name="row">{columns}</complexType>
             </schema>{row}</root></Body></Envelope>"#
         );
-        Function::from_rowset(Reply::read(reply.as_bytes()).unwrap().rowsets.remove(0))
+        Function::from_rowset(
+            Reply::read(reply.as_bytes(), false)
+                .unwrap()
+                .rowsets
+                .remove(0),
+        )
     }
 
     const ID: &str = r#"<element name="ID" type="unsignedLong"/>"#;

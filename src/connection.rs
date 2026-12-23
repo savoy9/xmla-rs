@@ -35,6 +35,7 @@ impl Connection {
         tokens: impl TokenSource + 'static,
         options: &ConnectOptions,
     ) -> Result<Self> {
+        options.view_as.validate()?;
         let retrier = Retrier::new(options);
         let route = service::route(workspace, model, Box::new(tokens), options, &retrier)?;
         Self::open(Arc::new(route), Some(model.to_owned()), options, retrier)
@@ -45,6 +46,12 @@ impl Connection {
     /// [`find_desktop_instances`](crate::find_desktop_instances) finds the port.
     #[cfg(windows)]
     pub fn desktop(port: u16, options: &ConnectOptions) -> Result<Self> {
+        options.view_as.validate()?;
+        if options.view_as.user.is_some() && options.view_as.roles.is_none() {
+            return Err(Error::InvalidInput(
+                "to simulate a user on Desktop, name at least one role".into(),
+            ));
+        }
         Self::open(
             Arc::new(crate::desktop::route(port, options)),
             None,
@@ -59,31 +66,60 @@ impl Connection {
         options: &ConnectOptions,
         retrier: Arc<Retrier>,
     ) -> Result<Self> {
-        let context = Context {
+        let desktop = catalog.is_none();
+        let mut context = Context {
             catalog,
             options: options.clone(),
+            act_as: desktop && options.view_as.user.is_some(),
         };
+        if desktop && options.view_as.roles.is_some() {
+            // ExtAuth must be the first command on its own socket.
+            let request = context.discover(
+                Session::Stateless,
+                &DiscoverRequest::new("DBSCHEMA_CATALOGS"),
+            )?;
+            let reply = exchange(&mut *route.open()?, &request, retrier.start(Repeat::Always))?;
+            context.catalog = Some(crate::view_as::desktop_catalog(&reply.rowsets)?);
+        }
         let mut transport = route.open()?;
         // Starting a session twice leaves one that nobody uses, which the engine expires.
         let reply = exchange(
             &mut *transport,
-            &context.statement(Session::Begin, ""),
+            &context.begin()?,
             retrier.start(Repeat::Always),
         )?;
         let session = reply
             .session_id
+            .filter(|id| !id.trim().is_empty())
             .ok_or_else(|| Error::Protocol("the engine did not start a session".into()))?;
+        if context.act_as {
+            // Desktop closes the socket after ExtAuth. The identity belongs to the session.
+            transport = route.open()?;
+        }
         let canceller = Canceller {
             route,
             context: context.clone(),
             session: session.into(),
             retrier,
         };
-        Ok(Self {
+        let mut connection = Self {
             transport,
             context,
             canceller,
-        })
+        };
+        if options.view_as.enabled() {
+            let catalog = connection
+                .context
+                .catalog
+                .clone()
+                .ok_or_else(|| Error::SignIn("no catalog for identity verification".into()))?;
+            if let Err(error) = options.view_as.verify(&mut connection, &catalog) {
+                // Don't replace the reason for the refusal with a possible teardown error.
+                let _ = connection.close();
+                return Err(error);
+            }
+        }
+        Ok(connection)
     }
 
     /// Runs a DAX query and returns one rowset per `EVALUATE`. For results that may not fit in

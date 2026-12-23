@@ -1,6 +1,6 @@
 [package]
 name = "xmla-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "XMLA driver for Power BI semantic models and local Power BI Desktop"
 license = "MIT"

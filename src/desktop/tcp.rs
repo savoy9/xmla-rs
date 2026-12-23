@@ -117,7 +117,7 @@ impl<S: Read + Write, C: Security> TcpTransport<S, C> {
                 .map_err(|_| Error::Protocol("a sign-in token that is not base64".into())),
             None => {
                 // A refusal arrives as an ordinary error reply.
-                Reply::read(reply.as_bytes())?;
+                Reply::read(reply.as_bytes(), false)?;
                 Err(Error::Protocol("a sign-in reply without a token".into()))
             }
         }
@@ -327,13 +327,14 @@ mod tests {
         let context = Context {
             catalog: None,
             options: ConnectOptions::default(),
+            act_as: false,
         };
         context.statement(Session::Use("S"), text)
     }
 
     fn exchange(transport: &mut dyn Transport, text: &str) -> Result<Reply> {
         transport.send(&request(text))?;
-        Reply::read(transport.reply()?)
+        Reply::read(transport.reply()?, false)
     }
 
     const REPLY: &str = "<Envelope><Body><root><schema><complexType name=\"row\"><element \

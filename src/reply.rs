@@ -170,8 +170,8 @@ pub(crate) struct Reply {
 
 impl Reply {
     /// Reads to the end of the reply. A failure reported by the engine becomes an error.
-    pub(crate) fn read(input: impl Read) -> Result<Self> {
-        let mut stream = ResultStream::new(input);
+    pub(crate) fn read(input: impl Read, impersonated: bool) -> Result<Self> {
+        let mut stream = ResultStream::new(input, impersonated);
         let (mut rowsets, mut warnings) = (Vec::new(), Vec::new());
         let mut current = Rowset::default();
         for event in stream.by_ref() {

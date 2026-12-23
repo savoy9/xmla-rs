@@ -299,9 +299,11 @@ impl Service {
         let _ = decoded(is_compressed, reply.body_mut().as_reader())
             .take(MAX_REFUSAL)
             .read_to_end(&mut body);
-        Err(match Reply::read(&body[..]) {
+        Err(match Reply::read(&body[..], request.impersonated) {
             // The engine explains more than a status does, unless the request never reached it.
             Err(Error::Server(e)) if !matches!(status, 429 | 502..=504) => Error::Server(e),
+            // Even a short JSON error identifier could be a role name.
+            _ if request.impersonated => refusal(XMLA_STEP, &reply, &[]),
             _ => refusal(XMLA_STEP, &reply, &body),
         })
     }
@@ -576,6 +578,176 @@ mod tests {
     }
 
     #[test]
+    fn service_identity_is_checked_before_queries() {
+        let options = ConnectOptions::default()
+            .roles(["North & South", "West"])
+            .effective_user("a&b@example.invalid");
+        let fake = Fake::with(
+            vec![
+                xml(EMPTY),
+                user("a&amp;b@example.invalid"),
+                roles("West,North &amp; South"),
+                xml(ONE),
+            ],
+            options,
+            |_| panic!("unexpected renewal"),
+        );
+        let mut connection = fake.connect().unwrap();
+        connection.query("q").unwrap();
+        let (_, begin) = fake.received.recv().unwrap();
+        assert!(begin.contains("<BeginSession"));
+        assert!(begin.contains("<Roles>North &amp; South,West</Roles>"));
+        assert!(begin.contains("<EffectiveUserName>a&amp;b@example.invalid</EffectiveUserName>"));
+        assert!(!begin.contains("ExtAuth"));
+        for expected in ["DISCOVER_PROPERTIES", "DBSCHEMA_CATALOGS", "<Statement>q"] {
+            let (_, request) = fake.received.recv().unwrap();
+            assert!(request.contains(expected));
+            assert!(request.contains("SessionId=\"S1\""));
+            assert!(!request.contains("<Roles>"));
+            assert!(
+                request.contains("<EffectiveUserName>a&amp;b@example.invalid</EffectiveUserName>")
+            );
+        }
+    }
+
+    fn user(name: &str) -> Act {
+        xml(&format!(
+            "<root><schema><complexType name=\"row\"><element name=\"PropertyName\" \
+             type=\"string\"/><element name=\"Value\" type=\"string\"/></complexType></schema>\
+             <row><PropertyName>UserName</PropertyName><Value>{name}</Value></row></root>"
+        ))
+    }
+
+    fn roles(list: &str) -> Act {
+        xml(&format!(
+            "<root><schema><complexType name=\"row\"><element name=\"CATALOG_NAME\" \
+             type=\"string\"/><element name=\"ROLES\" type=\"string\"/></complexType></schema>\
+             <row><CATALOG_NAME>Model</CATALOG_NAME><ROLES>{list}</ROLES></row></root>"
+        ))
+    }
+
+    #[test]
+    fn a_dynamic_role_can_be_followed_by_the_confirmed_user_but_not_another_role() {
+        for (list, success) in [
+            ("Dynamic,caller@example.invalid", true),
+            ("Dynamic,Other", false),
+        ] {
+            let fake = Fake::with(
+                vec![
+                    xml(EMPTY),
+                    user("caller@example.invalid"),
+                    roles(list),
+                    xml(EMPTY),
+                ],
+                ConnectOptions::default().roles(["Dynamic"]),
+                |_| unreachable!(),
+            );
+            match fake.connect() {
+                Ok(connection) if success => connection.close().unwrap(),
+                Err(Error::SignIn(_)) if !success => (),
+                _ => panic!("incorrect decision for catalog roles"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_or_different_identity_never_returns_a_connection() {
+        for (options, reply) in [
+            (ConnectOptions::default().roles(["A", "B"]), roles("A")),
+            (ConnectOptions::default().roles(["A"]), roles("A,B")),
+            (ConnectOptions::default().roles(["A"]), xml(ONE)),
+            (
+                ConnectOptions::default().effective_user("test@example.invalid"),
+                user("someone else"),
+            ),
+        ] {
+            let mut replies = vec![xml(EMPTY)];
+            if options.view_as.roles.is_some() {
+                replies.push(user("caller@example.invalid"));
+            }
+            replies.extend([reply, xml(EMPTY)]);
+            let fake = Fake::with(replies, options, |_| unreachable!());
+            assert!(matches!(fake.connect(), Err(Error::SignIn(_))));
+            assert!(
+                fake.received
+                    .try_iter()
+                    .last()
+                    .unwrap()
+                    .1
+                    .contains("<EndSession")
+            );
+        }
+    }
+
+    #[test]
+    fn impersonation_diagnostics_keep_codes_but_not_names() {
+        let fault = "<Fault><faultcode>X.0x1</faultcode><faultstring>PrivateRole or \
+            private@example.invalid refused</faultstring></Fault>";
+        let options = ConnectOptions::default().effective_user("private@example.invalid");
+        let fake = Fake::with(
+            vec![
+                xml(EMPTY),
+                user("private@example.invalid"),
+                xml(fault),
+                xml(fault),
+                Reply(403, XML, envelope(fault)),
+                Reply(403, JSON, br#"{"code":"PrivateRole"}"#.to_vec()),
+            ],
+            options,
+            |_| unreachable!(),
+        );
+        let mut connection = fake.connect().unwrap();
+        let streamed = connection
+            .query_stream("q")
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        for error in [
+            connection.query("q").unwrap_err(),
+            streamed,
+            connection.discover(&DiscoverRequest::new("r")).unwrap_err(),
+        ] {
+            let diagnostics = format!("{:?} {error} {error:?}", fake.options).to_lowercase();
+            assert!(!diagnostics.contains("private"));
+            assert!(matches!(error, Error::Server(e) if e.primary().unwrap().code == Some(1)));
+        }
+        let error = connection.query("q").unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Http {
+                status: 403,
+                code: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn invalid_view_as_options_do_not_even_request_a_token() {
+        for options in [
+            ConnectOptions::default().roles(Vec::<String>::new()),
+            ConnectOptions::default().roles([""]),
+            ConnectOptions::default().roles(["*", "private"]),
+            ConnectOptions::default().roles(["private,other"]),
+            ConnectOptions::default().roles(["private\0"]),
+            ConnectOptions::default().effective_user(" "),
+            ConnectOptions::default().effective_user("private\n"),
+        ] {
+            let result = Connection::service(
+                "powerbi://api.powerbi.com/v1.0/myorg/Workspace",
+                "Model",
+                || -> Result<AccessToken> { panic!("invalid identity reached the token source") },
+                &options,
+            );
+            let Err(Error::InvalidInput(why)) = result else {
+                panic!("expected invalid input")
+            };
+            assert!(!format!("{options:?} {why}").contains("private"));
+        }
+    }
+
+    #[test]
     fn a_session_from_start_to_end() {
         let one = envelope(ONE);
         let size = (one.len() as u32).to_le_bytes();
@@ -603,6 +775,7 @@ mod tests {
             assert!(head.contains(line), "{line:?} is not in {head}");
         }
         assert!(begin.contains("<BeginSession "));
+        assert!(!begin.contains("<Roles>") && !begin.contains("<EffectiveUserName>"));
         for expected in ["EVALUATE {1}", "<Cancel ", "<EndSession "] {
             let (_, request) = fake.received.recv().unwrap();
             assert!(request.contains(expected), "{expected}");

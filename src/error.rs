@@ -42,7 +42,7 @@ pub enum Error {
     },
     /// Reading or writing failed.
     Io(io::Error),
-    /// Windows or the local engine refused the sign-in.
+    /// Sign-in failed or the engine did not confirm the requested identity.
     SignIn(String),
     /// A reply named a host outside Microsoft's Power BI domains, so nothing was sent to it.
     UntrustedHost(String),
@@ -102,7 +102,7 @@ impl From<Error> for io::Error {
 }
 
 /// A failure reported by the engine.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ServerError {
     /// What the engine said, warnings included. There is always at least one error.
@@ -111,6 +111,15 @@ pub struct ServerError {
     /// index `completed.len()`; any rows it had already returned are dropped. This is always empty
     /// in the error that ends a [`ResultStream`](crate::ResultStream).
     pub completed: Vec<Rowset>,
+}
+
+impl fmt::Debug for ServerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerError")
+            .field("messages", &self.messages)
+            .field("completed_rowsets", &self.completed.len())
+            .finish()
+    }
 }
 
 impl ServerError {
@@ -193,6 +202,7 @@ pub struct ServerMessage {
     /// The engine's error code, usually written in hexadecimal.
     pub code: Option<u32>,
     /// The message, without the tags the engine puts around names from the model.
+    /// With impersonation, the text is withheld because it can contain identities.
     pub text: String,
     /// Where in the query text the problem is.
     pub location: Option<Location>,

@@ -1,6 +1,6 @@
 //! Connection settings.
 
-use crate::Retry;
+use crate::{Retry, view_as::ViewAs};
 use std::{fmt, sync::Arc, time::Duration};
 
 /// How replies are encoded on the wire. Results are the same either way.
@@ -23,6 +23,7 @@ pub struct ConnectOptions {
     pub(crate) retry_time: Duration,
     pub(crate) repeat_queries: bool,
     pub(crate) on_retry: Option<OnRetry>,
+    pub(crate) view_as: ViewAs,
 }
 
 #[derive(Clone)]
@@ -45,11 +46,35 @@ impl Default for ConnectOptions {
             retry_time: Duration::from_secs(60),
             repeat_queries: false,
             on_retry: None,
+            view_as: ViewAs::default(),
         }
     }
 }
 
 impl ConnectOptions {
+    /// Restricts a new session to the named roles. Supply one name per item, not a
+    /// comma-separated string. An empty list is an error, not a return to full access.
+    ///
+    /// Opening fails unless the catalog reports exactly these roles. Use a separate
+    /// unrestricted connection for metadata.
+    #[must_use]
+    pub fn roles(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.view_as.roles = Some(names.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Sets the user name for a new session. Opening fails unless the engine confirms it.
+    ///
+    /// On Desktop, also specify [`roles`](Self::roles). The name can be fictitious:
+    /// Desktop simulates the identity, not its membership. On the service, supply a
+    /// real UPN; the caller must be a workspace admin. Only the signed-in admin's own
+    /// UPN has been tested successfully there, without explicit roles.
+    #[must_use]
+    pub fn effective_user(mut self, name: impl Into<String>) -> Self {
+        self.view_as.user = Some(name.into());
+        self
+    }
+
     /// Sets how replies are encoded.
     #[must_use]
     pub fn encoding(mut self, encoding: Encoding) -> Self {

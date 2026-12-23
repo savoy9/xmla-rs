@@ -63,6 +63,49 @@ cargo run --example xmla -- desktops
 cargo run --example xmla -- desktop 12345 query "EVALUATE {1}"
 ```
 
+### View As
+
+Use separate sessions for metadata and restricted queries. Cloning the options
+does not change an open session.
+
+```rust
+let options = ConnectOptions::default();
+let mut metadata = Connection::desktop(port, &options)?;
+let mut restricted = Connection::desktop(
+    port,
+    &options.clone().roles(["Mine"]).effective_user("viewer@example.invalid"),
+)?;
+```
+
+For roles alone, use e.g. `options.roles(["Odd", "Two"])`. Pass individual
+names with the model's spelling and case. An empty list, an empty name or a
+comma in a name is an error. Before returning the connection the driver checks
+the requested user against `DISCOVER_PROPERTIES` and the requested roles against
+`DBSCHEMA_CATALOGS`. An unknown role can be silently dropped by the engine when
+another role is valid. The driver rejects the whole connection in that case.
+There is no fallback to an unrestricted query.
+
+**Desktop** accepts made-up users. Its undocumented `ActAs` command changes
+`USERPRINCIPALNAME()` but does not apply the user's own memberships. Without
+explicit roles it exposed every row in our test, so the driver requires at least
+one role with a user. A read role was denied every `TMSCHEMA` rowset we tried.
+
+**Service.** As a workspace admin we could restrict a session to one model
+role or several, including a dynamic role. The read role could not list tables,
+columns, measures or roles through `TMSCHEMA`. The service needs
+`EffectiveUserName` on every request, not just at sign-in. Microsoft
+[requires a workspace admin for this setting](https://learn.microsoft.com/en-us/analysis-services/instances/connection-string-properties-analysis-services).
+
+With `effective_user` alone, the signed-in admin's own UPN retained full
+access. The service rejected a made-up UPN (`0xC114004C`) and rejected the
+admin's UPN combined with a role with no members (`0xC1180096`), just as it
+rejected an unknown role alone. We have not tested a different real user,
+a successful user-plus-role combination on the service, or a non-admin caller.
+
+During impersonation, errors and warnings retain engine codes and locations
+but omit engine text, which can include user names. Treat result rows (including
+completed results on an error) as private. The driver does not redact data.
+
 ### Model metadata
 
 `metadata` reads a `TMSCHEMA` rowset into structs. Kinds, states and references to
@@ -131,6 +174,27 @@ A session can still end early, for example when the engine moves the model. Then
 cargo fmt --check
 cargo clippy --all-targets
 cargo test
+```
+
+The ignored `view_as` tests read **only a dedicated synthetic Desktop model**.
+Use two calculated tables with no relationships:
+
+```dax
+Orders = DATATABLE("Id", INTEGER, "Owner", STRING, {
+    {1, "viewer@example.invalid"}, {2, "other@example.invalid"},
+    {3, "viewer@example.invalid"}, {4, "other@example.invalid"}
+})
+Vault = DATATABLE("Key", INTEGER, {{42}})
+```
+
+Give three read roles filters on `Orders`: `Odd` uses `MOD([Id], 2) = 1`,
+`Two` uses `[Id] = 2`, and `Mine` uses `[Owner] = USERPRINCIPALNAME()`.
+A fourth read role, `Limited`, has `metadataPermission: none` on `Vault`.
+No members are needed. Refresh the fixture, then run:
+
+```powershell
+$env:XMLA_RS_VIEW_AS_PORT = "12345"  # the fixture's port only
+cargo test --test view_as -- --include-ignored --test-threads=1
 ```
 
 Contributor rules are in [AGENTS.md](AGENTS.md), and the reasons behind the main

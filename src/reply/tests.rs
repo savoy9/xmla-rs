@@ -54,7 +54,7 @@ fn fault(content: &str) -> String {
 }
 
 fn read(reply: &str) -> Result<Reply> {
-    Reply::read(reply.as_bytes())
+    Reply::read(reply.as_bytes(), false)
 }
 
 fn server_error(reply: &str) -> ServerError {
@@ -234,7 +234,7 @@ fn a_late_error_ends_a_stream() {
            </Messages></root>"#,
     );
     let reply = execute(&format!("<results>{}{failing}</results>", number(1)));
-    let mut stream = ResultStream::new(reply.as_bytes());
+    let mut stream = ResultStream::new(reply.as_bytes(), false);
     let mut events = Vec::new();
     let error = loop {
         match stream.next().unwrap() {

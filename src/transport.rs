@@ -32,7 +32,7 @@ pub(crate) fn exchange(
 ) -> Result<Reply> {
     loop {
         let result = transport.send(request);
-        match result.and_then(|()| Reply::read(transport.reply()?)) {
+        match result.and_then(|()| Reply::read(transport.reply()?, request.impersonated)) {
             Ok(reply) => return Ok(reply),
             Err(e) => attempts.after(e)?,
         }
@@ -49,5 +49,5 @@ pub(crate) fn stream<'a>(
     while let Err(e) = transport.send(request) {
         attempts.after(e)?;
     }
-    Ok(ResultStream::new(transport.reply()?))
+    Ok(ResultStream::new(transport.reply()?, request.impersonated))
 }
