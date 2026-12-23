@@ -34,15 +34,17 @@ pub enum ResultEvent {
 pub struct ResultStream<'a> {
     reader: ReplyReader<Box<dyn Read + 'a>>,
     messages: Vec<ServerMessage>,
+    impersonated: bool,
     has_failed: bool,
     is_done: bool,
 }
 
 impl<'a> ResultStream<'a> {
-    pub(crate) fn new(reply: impl Read + 'a) -> Self {
+    pub(crate) fn new(reply: impl Read + 'a, impersonated: bool) -> Self {
         Self {
             reader: ReplyReader::new(Box::new(reply)),
             messages: Vec::new(),
+            impersonated,
             has_failed: false,
             is_done: false,
         }
@@ -63,7 +65,11 @@ impl<'a> ResultStream<'a> {
                     self.has_failed = true;
                     continue;
                 }
-                ReplyEvent::Message(message) => {
+                ReplyEvent::Message(mut message) => {
+                    // The engine can quote either the caller or the simulated identity.
+                    if self.impersonated {
+                        message.text = "engine message withheld during impersonation".into();
+                    }
                     self.messages.push(message.clone());
                     self.has_failed |= message.severity == Severity::Error;
                     ResultEvent::Warning(message)
@@ -91,7 +97,13 @@ impl Iterator for ResultStream<'_> {
         if self.is_done {
             return None;
         }
-        let event = self.read_event().transpose();
+        let event = match self.read_event() {
+            // Parser diagnostics can include names from the response schema.
+            Err(Error::Protocol(_)) if self.impersonated => Some(Err(Error::Protocol(
+                "invalid reply during impersonation".into(),
+            ))),
+            other => other.transpose(),
+        };
         self.is_done = !matches!(event, Some(Ok(_)));
         event
     }

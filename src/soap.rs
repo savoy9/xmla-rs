@@ -24,19 +24,20 @@ impl Method {
 }
 
 /// What the session header asks for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub(crate) enum Session<'a> {
+    Stateless,
     Begin,
     Use(&'a str),
     End(&'a str),
 }
 
 /// A request ready for any transport.
-#[derive(Debug)]
 pub(crate) struct Request {
     pub(crate) method: Method,
     pub(crate) encoding: Encoding,
     pub(crate) envelope: String,
+    pub(crate) impersonated: bool,
 }
 
 /// The settings every request on a connection repeats.
@@ -44,9 +45,37 @@ pub(crate) struct Request {
 pub(crate) struct Context {
     pub(crate) catalog: Option<String>,
     pub(crate) options: ConnectOptions,
+    pub(crate) act_as: bool,
 }
 
 impl Context {
+    pub(crate) fn begin(&self) -> Result<Request> {
+        let identity = &self.options.view_as;
+        if !self.act_as {
+            return Ok(self.statement(Session::Begin, ""));
+        }
+        // Desktop's undocumented View As command takes a second XML document as text.
+        // RestrictRoles alone does not filter rows: the session also needs Roles.
+        let (Some(user), Some(catalog), Some(roles)) =
+            (&identity.user, &self.catalog, &identity.roles)
+        else {
+            return Err(Error::InvalidInput("incomplete Desktop identity".into()));
+        };
+        let info = format!(
+            "<Properties><UserName>{}</UserName><BypassAuthorization>true</BypassAuthorization>\
+             <RestrictCatalog>{}</RestrictCatalog><RestrictRoles>{}</RestrictRoles></Properties>",
+            escape(user),
+            escape(catalog),
+            escape(&roles.join(","))
+        );
+        let command = format!(
+            "<ExtAuth xmlns=\"{ENGINE}\"><AuthenticationScheme>ActAs</AuthenticationScheme>\
+             <ExtAuthInfo>{}</ExtAuthInfo></ExtAuth>",
+            escape(&info)
+        );
+        Ok(self.execute(Session::Begin, &command))
+    }
+
     pub(crate) fn statement(&self, session: Session<'_>, text: &str) -> Request {
         self.execute(session, &format!("<Statement>{}</Statement>", escape(text)))
     }
@@ -60,7 +89,7 @@ impl Context {
     }
 
     fn execute(&self, session: Session<'_>, command: &str) -> Request {
-        let properties = self.properties();
+        let properties = self.properties(session);
         self.request(
             Method::Execute,
             session,
@@ -84,7 +113,7 @@ impl Context {
             }
             let _ = write!(restrictions, "<{name}>{}</{name}>", escape(value));
         }
-        let properties = self.properties();
+        let properties = self.properties(session);
         Ok(self.request(
             Method::Discover,
             session,
@@ -99,7 +128,10 @@ impl Context {
 
     fn request(&self, method: Method, session: Session<'_>, body: &str) -> Request {
         let session = match session {
-            Session::Begin => format!("<BeginSession xmlns=\"{XMLA}\" mustUnderstand=\"1\"/>"),
+            Session::Stateless => String::new(),
+            Session::Begin => {
+                format!("<BeginSession xmlns=\"{XMLA}\" mustUnderstand=\"1\"/>")
+            }
             Session::Use(id) => session_tag("Session", id),
             Session::End(id) => session_tag("EndSession", id),
         };
@@ -119,16 +151,28 @@ impl Context {
             method,
             encoding,
             envelope,
+            impersonated: self.options.view_as.enabled(),
         }
     }
 
-    fn properties(&self) -> String {
+    fn properties(&self, session: Session<'_>) -> String {
         let mut list = String::new();
         let mut add = |name: &str, value: &str| {
             let _ = write!(list, "<{name}>{}</{name}>", escape(value));
         };
         if let Some(catalog) = &self.catalog {
             add("Catalog", catalog);
+        }
+        if matches!(session, Session::Begin)
+            && let Some(roles) = &self.options.view_as.roles
+        {
+            add("Roles", &roles.join(","));
+        }
+        // Unlike Roles, the service needs this on every request to find the session.
+        if !self.act_as
+            && let Some(user) = &self.options.view_as.user
+        {
+            add("EffectiveUserName", user);
         }
         if let Some(name) = &self.options.application_name {
             add("SspropInitAppName", name);
@@ -182,6 +226,7 @@ mod tests {
         Context {
             catalog: Some("Sales <1>".into()),
             options,
+            act_as: false,
         }
     }
 

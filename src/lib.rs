@@ -34,6 +34,7 @@ pub mod tmschema;
 mod token;
 mod transport;
 mod value;
+mod view_as;
 mod xpress;
 
 #[cfg(windows)]
