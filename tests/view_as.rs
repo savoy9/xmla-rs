@@ -2,7 +2,7 @@
 
 #![cfg(windows)]
 
-use xmla_rs::{ConnectOptions, Connection, DiscoverRequest, Error, Result, Value};
+use xmla_rs::{ConnectOptions, Connection, DiscoverRequest, Encoding, Error, Result, Value};
 
 fn open(options: &ConnectOptions) -> Result<Connection> {
     let port = std::env::var("XMLA_RS_VIEW_AS_PORT")
@@ -27,7 +27,13 @@ fn ids(connection: &mut Connection) -> Result<Vec<i64>> {
 #[test]
 #[ignore = "requires the synthetic View As model"]
 fn role_filters_and_object_permissions() -> Result<()> {
-    let options = ConnectOptions::default();
+    for encoding in [Encoding::Xpress, Encoding::SxXpress] {
+        check_roles(ConnectOptions::default().encoding(encoding))?;
+    }
+    Ok(())
+}
+
+fn check_roles(options: ConnectOptions) -> Result<()> {
     let mut admin = open(&options)?;
     assert_eq!(ids(&mut admin)?, [1, 2, 3, 4]);
     for (roles, expected) in [
@@ -55,8 +61,16 @@ fn role_filters_and_object_permissions() -> Result<()> {
 #[test]
 #[ignore = "requires the synthetic View As model"]
 fn dynamic_role_survives_transport_and_session_replacement() -> Result<()> {
+    for encoding in [Encoding::Xpress, Encoding::SxXpress] {
+        check_dynamic_role(encoding)?;
+    }
+    Ok(())
+}
+
+fn check_dynamic_role(encoding: Encoding) -> Result<()> {
     let user = "viewer@example.invalid";
     let options = ConnectOptions::default()
+        .encoding(encoding)
         .roles(["Mine"])
         .effective_user(user);
     for _ in 0..2 {
@@ -97,7 +111,12 @@ fn dynamic_role_survives_transport_and_session_replacement() -> Result<()> {
 #[test]
 #[ignore = "requires the synthetic View As model"]
 fn invalid_roles_do_not_return_a_connection() {
-    let options = ConnectOptions::default();
+    for encoding in [Encoding::Xpress, Encoding::SxXpress] {
+        check_invalid_roles(ConnectOptions::default().encoding(encoding));
+    }
+}
+
+fn check_invalid_roles(options: ConnectOptions) {
     assert!(matches!(
         open(&options.clone().roles(["Missing"])),
         Err(Error::Server(_))

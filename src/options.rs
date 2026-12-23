@@ -3,7 +3,9 @@
 use crate::{Retry, view_as::ViewAs};
 use std::{fmt, sync::Arc, time::Duration};
 
-/// How replies are encoded on the wire. Results are the same either way.
+/// Preferred reply format. The engine can answer in another supported format.
+/// Floating-point values keep the sign of zero sent on the wire: binary XML
+/// can preserve negative zero where text XML sends zero.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Encoding {
@@ -12,6 +14,10 @@ pub enum Encoding {
     /// XML compressed by the engine.
     #[default]
     Xpress,
+    /// Binary XML. Without compression this can be slower than XML for text.
+    Sx,
+    /// Compressed binary XML, for faster reads of large results.
+    SxXpress,
 }
 
 /// Settings for a [`Connection`](crate::Connection).
@@ -75,7 +81,7 @@ impl ConnectOptions {
         self
     }
 
-    /// Sets how replies are encoded.
+    /// Requests a reply format. The default is [`Encoding::Xpress`].
     #[must_use]
     pub fn encoding(mut self, encoding: Encoding) -> Self {
         self.encoding = encoding;

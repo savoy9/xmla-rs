@@ -40,9 +40,12 @@ pub struct ResultStream<'a> {
 }
 
 impl<'a> ResultStream<'a> {
-    pub(crate) fn new(reply: impl Read + 'a, impersonated: bool) -> Self {
+    pub(crate) fn new(reply: impl Into<crate::transport::Body<'a>>, impersonated: bool) -> Self {
         Self {
-            reader: ReplyReader::new(Box::new(reply)),
+            reader: match reply.into() {
+                crate::transport::Body::Text(input) => ReplyReader::new(input),
+                crate::transport::Body::Binary(input) => ReplyReader::binary(input),
+            },
             messages: Vec::new(),
             impersonated,
             has_failed: false,

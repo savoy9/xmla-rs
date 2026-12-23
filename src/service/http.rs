@@ -6,8 +6,7 @@ use crate::{
     reply::Reply,
     retry::{Repeat, Retrier},
     soap::{Request, XMLA},
-    transport::{Route, Transport},
-    xpress::XpressReader,
+    transport::{Body as ReplyBody, Route, Transport},
 };
 use chrono::DateTime;
 use serde_json::Value as Json;
@@ -271,6 +270,8 @@ impl Service {
         let flags = match request.encoding {
             Encoding::Plain => "0,0,0,0,0",
             Encoding::Xpress => "1,0,0,0,1",
+            Encoding::Sx => "1,0,0,1,0",
+            Encoding::SxXpress => "1,0,0,1,1",
         };
         let mut post = self
             .agent
@@ -294,18 +295,27 @@ impl Service {
             return Ok(reply);
         }
         let mut body = vec![];
-        let is_compressed = is_compressed(&reply);
-        // What arrived before a failure can still explain the refusal.
-        let _ = decoded(is_compressed, reply.body_mut().as_reader())
-            .take(MAX_REFUSAL)
-            .read_to_end(&mut body);
-        Err(match Reply::read(&body[..], request.impersonated) {
-            // The engine explains more than a status does, unless the request never reached it.
-            Err(Error::Server(e)) if !matches!(status, 429 | 502..=504) => Error::Server(e),
+        // An XMLA fault can explain a refusal better than the status alone.
+        if let Ok(encoding) = reply_encoding(&reply) {
+            let input = ReplyBody::decode(encoding, reply.body_mut().as_reader());
+            let limited = match input {
+                ReplyBody::Text(reader) => ReplyBody::from(reader.take(MAX_REFUSAL)),
+                ReplyBody::Binary(reader) => ReplyBody::Binary(Box::new(reader.take(MAX_REFUSAL))),
+            };
+            if let Err(Error::Server(e)) = Reply::read(limited, request.impersonated)
+                && !matches!(status, 429 | 502..=504)
+            {
+                return Err(Error::Server(e));
+            }
+        } else if !request.impersonated {
             // Even a short JSON error identifier could be a role name.
-            _ if request.impersonated => refusal(XMLA_STEP, &reply, &[]),
-            _ => refusal(XMLA_STEP, &reply, &body),
-        })
+            let _ = reply
+                .body_mut()
+                .as_reader()
+                .take(MAX_REFUSAL)
+                .read_to_end(&mut body);
+        }
+        Err(refusal(XMLA_STEP, &reply, &body))
     }
 }
 
@@ -344,26 +354,19 @@ impl Transport for HttpTransport {
         Ok(())
     }
 
-    fn reply(&mut self) -> Result<Box<dyn Read + '_>> {
+    fn reply(&mut self) -> Result<ReplyBody<'_>> {
         let reply = self.reply.take();
         let reply = reply.ok_or_else(|| Error::Protocol("there is no reply to read".into()))?;
-        let is_compressed = is_compressed(&reply);
-        Ok(decoded(
-            is_compressed,
+        let encoding = reply_encoding(&reply)?;
+        Ok(ReplyBody::decode(
+            encoding,
             NetworkReader(reply.into_body().into_reader()),
         ))
     }
 }
 
-fn is_compressed(reply: &Response<Body>) -> bool {
-    header(reply, "content-type").is_some_and(|t| t.contains("xpress"))
-}
-
-fn decoded<'a>(is_compressed: bool, body: impl Read + 'a) -> Box<dyn Read + 'a> {
-    match is_compressed {
-        true => Box::new(XpressReader::new(body)),
-        false => Box::new(body),
-    }
+fn reply_encoding(reply: &Response<Body>) -> Result<Encoding> {
+    Encoding::from_content_type(header(reply, "content-type").unwrap_or_default())
 }
 
 /// Tells failures of the network from other I/O errors.
@@ -745,6 +748,36 @@ mod tests {
             };
             assert!(!format!("{options:?} {why}").contains("private"));
         }
+    }
+
+    #[test]
+    fn binary_negotiation_accepts_a_downgrade_but_not_an_unknown_type() {
+        let fake = Fake::with(
+            vec![
+                xml(EMPTY),
+                xml(ONE),
+                Reply(
+                    200,
+                    "Content-Type: application/unknown+xpress",
+                    envelope(ONE),
+                ),
+            ],
+            ConnectOptions::default().encoding(Encoding::SxXpress),
+            |_| panic!("unexpected renewal"),
+        );
+        let mut connection = fake.connect().unwrap();
+        assert_eq!(
+            connection.query("q").unwrap().rowsets[0].rows,
+            [[Value::Integer(1)]]
+        );
+        assert!(matches!(connection.query("q"), Err(Error::Protocol(_))));
+        for _ in 0..3 {
+            let (head, body) = fake.received.recv().unwrap();
+            assert!(head.contains("x-transport-caps-negotiation-flags: 1,0,0,1,1"));
+            assert!(head.contains("x-ms-xmlacaps-negotiation-flags: 1,0,0,1,1"));
+            assert!(body.contains("<Capability>sx</Capability><Capability>xpress</Capability>"));
+        }
+        assert!(fake.retries.try_recv().is_err());
     }
 
     #[test]
