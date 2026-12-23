@@ -331,8 +331,8 @@ mod tests {
             Ok(())
         }
 
-        fn reply(&mut self) -> Result<Box<dyn Read + '_>> {
-            Ok(Box::new(self))
+        fn reply(&mut self) -> Result<crate::transport::Body<'_>> {
+            Ok(self.into())
         }
 
         fn is_ready(&self) -> bool {

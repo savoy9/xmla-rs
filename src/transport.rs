@@ -1,7 +1,45 @@
 //! What a connection needs from the network, whichever engine is at the other end.
 
-use crate::{Result, ResultStream, reply::Reply, retry::Attempts, soap::Request};
+use crate::{
+    Encoding, Error, Result, ResultStream, reply::Reply, retry::Attempts, soap::Request,
+    xpress::XpressReader,
+};
 use std::io::Read;
+
+pub(crate) enum Body<'a> {
+    Text(Box<dyn Read + 'a>),
+    Binary(Box<dyn Read + 'a>),
+}
+
+impl Encoding {
+    pub(crate) fn from_content_type(content_type: &str) -> Result<Self> {
+        let mime = content_type.split(';').next().unwrap_or_default().trim();
+        match mime.to_ascii_lowercase().as_str() {
+            "text/xml" | "application/xml" => Ok(Self::Plain),
+            "application/xml+xpress" => Ok(Self::Xpress),
+            "application/sx" => Ok(Self::Sx),
+            "application/sx+xpress" => Ok(Self::SxXpress),
+            _ => Err(Error::Protocol("unsupported XMLA content type".into())),
+        }
+    }
+}
+
+impl<'a> Body<'a> {
+    pub(crate) fn decode(encoding: Encoding, input: impl Read + 'a) -> Self {
+        match encoding {
+            Encoding::Plain => input.into(),
+            Encoding::Xpress => XpressReader::new(input).into(),
+            Encoding::Sx => Self::Binary(Box::new(input)),
+            Encoding::SxXpress => Self::Binary(Box::new(XpressReader::new(input))),
+        }
+    }
+}
+
+impl<'a, R: Read + 'a> From<R> for Body<'a> {
+    fn from(reader: R) -> Self {
+        Self::Text(Box::new(reader))
+    }
+}
 
 /// Sends requests one at a time.
 pub(crate) trait Transport: Send {
@@ -10,7 +48,7 @@ pub(crate) trait Transport: Send {
 
     /// Returns the reply to the request just sent. It is decrypted and decompressed as it is read,
     /// so callers can use rows while later ones are still on their way.
-    fn reply(&mut self) -> Result<Box<dyn Read + '_>>;
+    fn reply(&mut self) -> Result<Body<'_>>;
 
     /// Whether another request can be sent. If not, open a new transport.
     fn is_ready(&self) -> bool {

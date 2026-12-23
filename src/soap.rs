@@ -4,7 +4,7 @@ use crate::{ConnectOptions, DiscoverRequest, Encoding, Error, Result};
 use std::fmt::Write as _;
 
 pub(crate) const XMLA: &str = "urn:schemas-microsoft-com:xml-analysis";
-const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
+pub(crate) const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const ENGINE: &str = "http://schemas.microsoft.com/analysisservices/2003/engine";
 
 /// The two XMLA methods.
@@ -136,12 +136,16 @@ impl Context {
             Session::End(id) => session_tag("EndSession", id),
         };
         let encoding = self.options.encoding;
-        let capabilities = match encoding {
-            Encoding::Plain => String::new(),
-            Encoding::Xpress => format!(
-                "<ProtocolCapabilities xmlns=\"{ENGINE}\"><Capability>xpress</Capability>\
-                 </ProtocolCapabilities>"
-            ),
+        let caps = match encoding {
+            Encoding::Plain => "",
+            Encoding::Xpress => "<Capability>xpress</Capability>",
+            Encoding::Sx => "<Capability>sx</Capability>",
+            Encoding::SxXpress => "<Capability>sx</Capability><Capability>xpress</Capability>",
+        };
+        let capabilities = if caps.is_empty() {
+            String::new()
+        } else {
+            format!("<ProtocolCapabilities xmlns=\"{ENGINE}\">{caps}</ProtocolCapabilities>")
         };
         let envelope = format!(
             "<Envelope xmlns=\"{SOAP}\"><Header>{session}{capabilities}</Header>\

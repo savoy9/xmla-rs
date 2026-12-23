@@ -341,8 +341,8 @@ fn compare_with_adomd(target: &Target) {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-fn cancel(target: &Target) {
-    let mut connection = target.connect(Encoding::Xpress);
+fn cancel(target: &Target, encoding: Encoding) {
+    let mut connection = target.connect(encoding);
     let canceller = connection.canceller();
     canceller.cancel().expect("cancelling when nothing runs");
     assert_eq!(
@@ -517,8 +517,8 @@ fn metadata(target: &Target) {
 
 /// Reads every rowset the engine lists, up to the row limit. The engine may refuse one, but the driver must be able to
 /// read whatever it returns.
-fn discover_everything(target: &Target) {
-    let mut connection = target.connect(Encoding::Xpress);
+fn discover_everything(target: &Target, encoding: Encoding) {
+    let mut connection = target.connect(encoding);
     let request = DiscoverRequest::new("DISCOVER_SCHEMA_ROWSETS");
     let (list, _) = discover(&mut connection, &request).unwrap();
     let name = list.column_index("SchemaName").unwrap();
@@ -548,7 +548,7 @@ fn discover_everything(target: &Target) {
             Err(Error::Server(_)) => refused += 1,
             Err(e) => {
                 bad.push(format!("{name}: {e}"));
-                connection = target.connect(Encoding::Xpress);
+                connection = target.connect(encoding);
             }
         }
     }
@@ -565,8 +565,47 @@ fn service_matches_adomd() {
 
 #[test]
 #[ignore = "needs a Power BI workspace"]
+fn service_binary_constants() -> xmla_rs::Result<()> {
+    let options = ConnectOptions::default()
+        .encoding(Encoding::SxXpress)
+        .retry_time(Duration::ZERO);
+    let mut connection = Connection::service(
+        &variable("XMLA_RS_TEST_WORKSPACE"),
+        &variable("XMLA_RS_TEST_MODEL"),
+        az_token,
+        &options,
+    )?;
+    let result = connection.query(
+        r#"EVALUATE ROW("a",9007199254740993,
+        "b",CURRENCY(900719925474099)+CURRENCY(0.1234),
+        "c",CONVERT(-7.75,DATETIME),"d",BLANK(),"e","","f",TRUE())"#,
+    )?;
+    assert!(
+        result.rowsets[0].rows
+            == [[
+                Value::Integer(9007199254740993),
+                Value::Decimal("900719925474099.1234".parse().unwrap()),
+                Value::DateTime("1899-12-23T18:00:00".parse().unwrap()),
+                Value::Blank,
+                Value::Text(String::new()),
+                Value::Boolean(true),
+            ]]
+    );
+    match connection.query(QUERIES[8]) {
+        Err(Error::Server(e)) if !e.is_throttled() => {
+            assert!(e.completed.len() == 1 && e.completed[0].rows == [[Value::Integer(1)]]);
+            assert!(e.primary().and_then(|m| m.code).is_some());
+        }
+        Err(e) => return Err(e),
+        Ok(_) => panic!("expected a late engine error"),
+    }
+    connection.close()
+}
+
+#[test]
+#[ignore = "needs a Power BI workspace"]
 fn service_cancel() {
-    cancel(&Target::service());
+    cancel(&Target::service(), Encoding::Xpress);
 }
 
 #[test]
@@ -584,7 +623,7 @@ fn service_metadata() {
 #[test]
 #[ignore = "needs a Power BI workspace"]
 fn service_discover_everything() {
-    discover_everything(&Target::service());
+    discover_everything(&Target::service(), Encoding::Xpress);
 }
 
 #[test]
@@ -596,7 +635,9 @@ fn desktop_matches_adomd() {
 #[test]
 #[ignore = "needs a running Power BI Desktop"]
 fn desktop_cancel() {
-    cancel(&Target::desktop());
+    for encoding in [Encoding::Xpress, Encoding::SxXpress] {
+        cancel(&Target::desktop(), encoding);
+    }
 }
 
 #[test]
@@ -614,5 +655,162 @@ fn desktop_metadata() {
 #[test]
 #[ignore = "needs a running Power BI Desktop"]
 fn desktop_discover_everything() {
-    discover_everything(&Target::desktop());
+    for encoding in [Encoding::Xpress, Encoding::SxXpress] {
+        discover_everything(&Target::desktop(), encoding);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs a running Power BI Desktop"]
+fn desktop_binary_parity() -> xmla_rs::Result<()> {
+    fn compare(a: &Rowset, b: &Rowset) -> usize {
+        assert!(a.columns == b.columns, "schema mismatch");
+        assert_eq!(a.rows.len(), b.rows.len());
+        let mut count = 0;
+        for (i, (x, y)) in a.rows.iter().zip(&b.rows).enumerate() {
+            assert_eq!(x.len(), y.len());
+            for (j, (x, y)) in x.iter().zip(y).enumerate() {
+                match (x, y) {
+                    (Value::Double(x), Value::Double(y))
+                        if *x == 0. && *y == 0. && x.to_bits() != y.to_bits() =>
+                    {
+                        assert!(x.is_sign_positive() && y.is_sign_negative());
+                    }
+                    (Value::Table(x), Value::Table(y)) => {
+                        count += compare(x, y);
+                        continue;
+                    }
+                    (Value::Double(x), Value::Double(y)) => assert!(
+                        x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()),
+                        "binary64 mismatch at {i}/{j}"
+                    ),
+                    _ => assert!(x == y, "value mismatch at {i}/{j}"),
+                }
+                count += 1;
+            }
+        }
+        count
+    }
+    let target = Target::desktop();
+    let mut plain = target.connect(Encoding::Plain);
+    let extra = [
+        r#"EVALUATE ROW("hi",CURRENCY(922337203685477)+CURRENCY(0.5807),
+            "lo",-CURRENCY(922337203685477)-CURRENCY(0.5808),
+            "max",9223372036854775807,"min",-9223372036854775807-1,
+            "blank",BLANK(),"empty","", "exact",CURRENCY(900719925474099)+CURRENCY(0.1234))"#,
+        r#"EVALUATE ROW("a",CONVERT(-7.75,DATETIME),"b",CONVERT(-0.25,DATETIME),
+            "c",DATE(9999,12,31)+25919999/25920000,"d",DATE(1900,3,1))"#,
+        r#"EVALUATE ADDCOLUMNS(GENERATESERIES(1,7),"v",SWITCH([Value],1,TRUE(),2,"s",
+            3,IF([Value]=3,42,"i"),4,IF([Value]=4,CURRENCY(4.0001),"c"),
+            5,IF([Value]=5,1/3,"r"),6,IF([Value]=6,DATE(2000,1,1),"d"),BLANK())) ORDER BY [Value]"#,
+        r#"EVALUATE SELECTCOLUMNS(GENERATESERIES(0,299),"t",DATE(2024,2,29)+[Value]/25920000) ORDER BY [t]"#,
+        r#"EVALUATE ROW("large",REPT("abc<>&",5000), "empty","", "blank",BLANK())"#,
+    ];
+    for encoding in [Encoding::Sx, Encoding::SxXpress] {
+        let mut binary = target.connect(encoding);
+        let mut count = 0;
+        for (i, q) in extra.iter().chain(&QUERIES).enumerate() {
+            println!("{encoding:?} query {i}");
+            match (plain.query(q), binary.query(q)) {
+                (Ok(a), Ok(b)) => {
+                    assert!(a.warnings == b.warnings);
+                    assert_eq!(a.rowsets.len(), b.rowsets.len());
+                    for (a, b) in a.rowsets.iter().zip(&b.rowsets) {
+                        count += compare(a, b);
+                    }
+                    let rs = &b.rowsets[0];
+                    match i {
+                        0 => assert!(
+                            rs.rows[0]
+                                == [
+                                    Value::Decimal("922337203685477.5807".parse().unwrap()),
+                                    Value::Decimal("-922337203685477.5808".parse().unwrap()),
+                                    Value::Integer(i64::MAX),
+                                    Value::Integer(i64::MIN),
+                                    Value::Blank,
+                                    Value::Text(String::new()),
+                                    Value::Decimal("900719925474099.1234".parse().unwrap())
+                                ]
+                        ),
+                        1 => {
+                            for (cell, expected) in rs.rows[0].iter().zip([
+                                "1899-12-23T18:00:00",
+                                "1899-12-30T06:00:00",
+                                "9999-12-31T23:59:59.996667",
+                                "1900-03-01T00:00:00",
+                            ]) {
+                                assert!(*cell == Value::DateTime(expected.parse().unwrap()));
+                            }
+                        }
+                        2 => {
+                            assert_eq!(rs.columns[1].data_type, ColumnType::Variant);
+                            let variants = rs.rows.iter().map(|r| &r[1]).collect::<Vec<_>>();
+                            assert!(matches!(
+                                variants.as_slice(),
+                                [
+                                    Value::Boolean(_),
+                                    Value::Text(_),
+                                    Value::Integer(_),
+                                    Value::Decimal(_),
+                                    Value::Double(_),
+                                    Value::DateTime(_),
+                                    Value::Blank
+                                ]
+                            ));
+                        }
+                        3 => assert_eq!(rs.rows.len(), 300),
+                        _ => (),
+                    }
+                }
+                (Err(Error::Server(a)), Err(Error::Server(b))) if i >= extra.len() + 7 => {
+                    assert!(a.messages == b.messages);
+                    assert_eq!(a.completed.len(), b.completed.len());
+                    for (a, b) in a.completed.iter().zip(&b.completed) {
+                        count += compare(a, b);
+                    }
+                }
+                (_, Err(e)) => return Err(e),
+                (Err(e), _) => return Err(e),
+            }
+        }
+        for name in [
+            "DISCOVER_SCHEMA_ROWSETS",
+            "DISCOVER_PROPERTIES",
+            "DISCOVER_LITERALS",
+            "DISCOVER_KEYWORDS",
+            "TMSCHEMA_COLUMNS",
+        ] {
+            println!("{encoding:?} {name}");
+            let req = DiscoverRequest::new(name);
+            let (a, whole) = discover(&mut plain, &req)?;
+            assert!(whole);
+            let (b, whole) = discover(&mut binary, &req)?;
+            assert!(whole);
+            if name == "DISCOVER_SCHEMA_ROWSETS" {
+                assert!(
+                    b.rows
+                        .iter()
+                        .flatten()
+                        .any(|v| matches!(v, Value::Table(_)))
+                );
+            }
+            count += compare(&a, &b);
+        }
+        let mut stream = binary.query_stream(QUERIES[8])?;
+        assert!(matches!(
+            stream.next(),
+            Some(Ok(ResultEvent::RowsetStart(_)))
+        ));
+        assert!(matches!(stream.next(), Some(Ok(ResultEvent::Row(_)))));
+        assert!(matches!(stream.next(), Some(Ok(ResultEvent::RowsetEnd))));
+        assert!(matches!(stream.last(), Some(Err(Error::Server(_)))));
+        let mut stream = binary.query_stream(LARGE)?;
+        assert!(matches!(stream.nth(1), Some(Ok(ResultEvent::Row(_)))));
+        drop(stream);
+        assert!(binary.query("EVALUATE {42}")?.rowsets[0].rows[0] == [Value::Integer(42)]);
+        binary.close()?;
+        println!("{encoding:?}: {count} scalar comparisons");
+    }
+    plain.close()
 }

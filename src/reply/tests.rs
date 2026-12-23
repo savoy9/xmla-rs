@@ -3,6 +3,279 @@
 use super::*;
 use crate::ServerError;
 
+fn sx_sample(discover: bool, schema: &str, value: &[u8]) -> Vec<u8> {
+    fn text(data: &mut Vec<u8>, token: u8, s: &str) {
+        data.extend([token, s.encode_utf16().count() as u8]);
+        data.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+    }
+    let mut data = vec![0xdf, 0xff, 1, 0xb0, 4];
+    for value in [
+        crate::soap::SOAP,
+        crate::soap::XMLA,
+        "urn:schemas-microsoft-com:xml-analysis:rowset",
+        "http://www.w3.org/2001/XMLSchema",
+        "xsd",
+    ] {
+        text(&mut data, 0xf0, value);
+    }
+    for (i, name) in [
+        "Envelope",
+        if discover {
+            "DiscoverResponse"
+        } else {
+            "ExecuteResponse"
+        },
+        "root",
+        "schema",
+        "complexType",
+        "element",
+        "name",
+        "type",
+        "row",
+        "n",
+        "Body",
+    ]
+    .iter()
+    .enumerate()
+    {
+        text(&mut data, 0xf0, name);
+        let (ns, prefix) = match i {
+            0 | 10 => (1, 0),
+            1 => (2, 0),
+            3..=5 => (4, 5),
+            6 | 7 => (0, 0),
+            _ => (3, 0),
+        };
+        data.extend([0xef, ns, prefix, i as u8 + 6]);
+    }
+    data.extend([
+        0xf8, 1, 0xf8, 11, 0xf8, 2, 0xf8, 3, 0xf8, 4, 0xf8, 5, 0xf6, 7,
+    ]);
+    text(&mut data, 0x0e, "row");
+    data.extend([0xf5, 0xf8, 6, 0xf6, 7]);
+    text(&mut data, 0x0e, "n");
+    if !schema.is_empty() {
+        data.extend([0xf6, 8]);
+        text(&mut data, 0x0e, &format!("xsd:{schema}"));
+    }
+    data.extend([0xf5, 0xf7, 0xf7, 0xf7, 0xf8, 9, 0xf8, 10]);
+    data.extend(value);
+    data.extend([0xf7; 6]);
+    data
+}
+
+fn sx_read(bytes: &[u8]) -> Result<Reply> {
+    Reply::read(crate::transport::Body::Binary(Box::new(bytes)), false)
+}
+
+#[test]
+fn sx_uses_declared_type_and_preserves_unsigned_metadata() {
+    let whole = sx_sample(false, "long", &[0x01, 0xff, 0xff]);
+    assert_eq!(
+        sx_read(&whole).unwrap().rowsets[0].rows[0],
+        [Value::Integer(-1)]
+    );
+    let mut bytes = vec![0x8b];
+    bytes.extend(u64::MAX.to_le_bytes());
+    let metadata = sx_sample(true, "unsignedLong", &bytes);
+    assert_eq!(
+        sx_read(&metadata).unwrap().rowsets[0].rows[0],
+        [Value::Decimal(u64::MAX.into())]
+    );
+    assert!(sx_read(&sx_sample(false, "long", &bytes)).is_err());
+    assert!(sx_read(&sx_sample(true, "int", &bytes)).is_err());
+    assert!(sx_read(&sx_sample(false, "long", &[4, 0, 0, 0, 0, 0, 0, 0, 0])).is_err());
+    assert!(sx_read(&sx_sample(false, "byte", &[1, 0, 1])).is_err());
+}
+
+#[test]
+fn sx_requires_the_whole_reply_and_rejects_damaged_values() {
+    let data = sx_sample(false, "string", &[0x11, 2, 0x3d, 0xd8, 0, 0xde]);
+    assert_eq!(
+        sx_read(&data).unwrap().rowsets[0].rows[0],
+        [text("\u{1f600}")]
+    );
+    for cut in 0..data.len() {
+        assert!(sx_read(&data[..cut]).is_err(), "cut at {cut}");
+    }
+    for (schema, bytes) in [
+        ("boolean", &[0x86, 2][..]),
+        ("dateTime", &[0x12, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff]),
+        ("string", &[0x11, 1, 0, 0xd8]),
+        ("string", &[0x11, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        ("string", &[0x11, 0x81, 0x80, 0x80, 4]),
+        ("base64Binary", &[0x0c, 0x81, 0x80, 0x80, 8]),
+        ("dateTime", &[0x12, 0, 0, 0, 0x80, 0, 0, 0, 0]),
+        ("dateTime", &[0x12, 0xff, 0xff, 0xff, 0x7f, 0, 0, 0, 0]),
+        ("decimal", &[4, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("float", &[4, 1, 0, 0, 0, 0, 0, 0, 0]),
+        ("bogus", &[0x11, 0]),
+        ("string", &[0xea, 0]),
+        ("string", &[0x00]),
+        ("long", &[0x01, 1, 0, 0x01, 2, 0]),
+    ] {
+        assert!(sx_read(&sx_sample(false, schema, bytes)).is_err());
+    }
+    let mut broken = data.clone();
+    broken[2] = 3;
+    assert!(sx_read(&broken).is_err());
+    let mut broken = data.clone();
+    let first = broken.iter().position(|&b| b == 0xf8).unwrap();
+    broken[first + 1] = 0;
+    assert!(sx_read(&broken).is_err());
+    let mut trailing = data;
+    trailing.push(0xf7);
+    assert!(sx_read(&trailing).is_err());
+}
+
+#[test]
+fn sx_preserves_signed_limits_ticks_and_variant_types() {
+    fn one(schema: &str, bytes: &[u8]) -> Value {
+        sx_read(&sx_sample(false, schema, bytes))
+            .unwrap()
+            .rowsets
+            .remove(0)
+            .rows
+            .remove(0)
+            .remove(0)
+    }
+    for n in [i64::MIN, i64::MAX, 9_007_199_254_740_991_234] {
+        let mut token = vec![8];
+        token.extend(n.to_le_bytes());
+        assert_eq!(one("long", &token), Value::Integer(n));
+        token[0] = 5;
+        let expected = Value::Decimal(rust_decimal::Decimal::from_i128_with_scale(n.into(), 4));
+        assert_eq!(one("decimal", &token), expected);
+        assert_eq!(one("", &token), expected);
+    }
+    for (days, ticks, expected) in [
+        (-9_i32, 19440000_u32, "1899-12-23T18:00:00"),
+        (-2, 6480000, "1899-12-30T06:00:00"),
+        (0, 1, "1900-01-01T00:00:00.003333"),
+        (0, 2, "1900-01-01T00:00:00.006667"),
+        (2958463, 25919999, "9999-12-31T23:59:59.996667"),
+    ] {
+        let mut token = vec![0x12];
+        token.extend(days.to_le_bytes());
+        token.extend(ticks.to_le_bytes());
+        assert_eq!(
+            one("dateTime", &token),
+            Value::DateTime(expected.parse().unwrap())
+        );
+    }
+    let mut token = vec![4];
+    token.extend((-0.0_f64).to_le_bytes());
+    assert!(matches!(one("double",&token),Value::Double(x) if x.to_bits()==(-0.0_f64).to_bits()));
+    assert_eq!(one("", &[0x86, 1]), Value::Boolean(true));
+    assert_eq!(one("", &[0x11, 0]), text(""));
+    assert_eq!(one("string", &[]), text(""));
+    assert_eq!(one("long", &[7, 255]), Value::Integer(-1));
+    assert_eq!(one("long", &[0x88, 255]), Value::Integer(255));
+}
+
+#[test]
+fn sx_checks_expanded_names_and_depth() {
+    let sample = sx_sample(false, "long", &[1, 1, 0]);
+    for name in [[0xef, 1, 0, 6], [0xef, 4, 5, 9], [0xef, 3, 0, 15]] {
+        let mut data = sample.clone();
+        let at = data.windows(4).position(|s| s == name).unwrap();
+        data[at + 1] = 2;
+        assert!(matches!(sx_read(&data), Err(Error::Protocol(_))));
+    }
+    let mut data = sample.clone();
+    let at = data
+        .windows(4)
+        .position(|s| s == [0xf8, 1, 0xf8, 11])
+        .unwrap()
+        + 2;
+    // Bind the envelope's default namespace to a conflicting URI.
+    let mut decl = vec![0xf0, 5];
+    decl.extend("xmlns".encode_utf16().flat_map(u16::to_le_bytes));
+    decl.extend([0xef, 0, 17, 0, 0xf6, 12, 0x11, 1, b'x', 0, 0xf5]);
+    data.splice(at..at, decl);
+    assert!(matches!(sx_read(&data), Err(Error::Protocol(_))));
+    let mut data = sample;
+    let at = data.windows(2).position(|s| s == [0xf8, 5]).unwrap();
+    data.splice(at..at, [0xf8, 5].repeat(65));
+    assert!(matches!(sx_read(&data), Err(Error::Protocol(_))));
+}
+
+#[test]
+fn sx_xpress_reads_across_block_boundaries() {
+    let sample = sx_sample(false, "long", &[0x02, 42, 0, 0, 0]);
+    let mut packed = Vec::new();
+    for chunk in sample.chunks(7) {
+        let size = (chunk.len() as u32).to_le_bytes();
+        packed.extend(size);
+        packed.extend(size);
+        packed.extend(chunk);
+    }
+    let encoding =
+        crate::Encoding::from_content_type("Application/Sx+Xpress; charset=utf-8").unwrap();
+    let read = |bytes: &[u8]| Reply::read(crate::transport::Body::decode(encoding, bytes), false);
+    assert_eq!(
+        read(&packed).unwrap().rowsets[0].rows,
+        [[Value::Integer(42)]]
+    );
+    packed.pop();
+    assert!(read(&packed).is_err());
+}
+
+#[test]
+fn sx_discover_keeps_metadata_lexical_forms_and_embedded_xml() {
+    let integer = [0x02, 42, 0, 0, 0];
+    assert!(sx_read(&sx_sample(false, "string", &integer)).is_err());
+    let property = sx_read(&sx_sample(true, "string", &integer)).unwrap();
+    assert_eq!(property.rowsets[0].rows, [[text("42")]]);
+    let literal = sx_read(&sx_sample(true, "int", &[0x11, 2, b'4', 0, b'2', 0])).unwrap();
+    assert_eq!(literal.rowsets[0].rows, [[Value::Integer(42)]]);
+
+    // A prefixed child with an implicit binding must still be standalone XML.
+    let mut doc = vec![0xf8, 6, 0x11, 2, b'&', 0, b'\r', 0, 0xf7];
+    let reply = sx_read(&sx_sample(true, "xmlDocument", &doc)).unwrap();
+    assert_eq!(reply.rowsets[0].rows, [[Value::Xml(
+        r#"<n><xsd:element xmlns:xsd="http://www.w3.org/2001/XMLSchema">&amp;&#13;</xsd:element></n>"#.into()
+    )]]);
+    doc[2] = 0xee;
+    assert!(sx_read(&sx_sample(true, "xmlDocument", &doc)).is_err());
+}
+
+#[test]
+#[ignore = "deterministic binary XML mutation fuzzing"]
+fn sx_mutations() {
+    // Some mutations are well-formed. They must still terminate without panicking.
+    let mut seed = 0xb1_4d_58_4cu32;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as usize
+    };
+    for (schema, atom) in [
+        ("dateTime", &[0x12, 0, 0, 0, 0, 1, 0, 0, 0][..]),
+        ("string", &[0x11, 1, 65, 0]),
+        ("", &[5, 0, 0, 0, 0, 0, 0, 0, 0]),
+        ("unsignedLong", &[0x8b, 0, 0, 0, 0, 0, 0, 0, 0]),
+    ] {
+        let sample = sx_sample(schema == "unsignedLong", schema, atom);
+        for _ in 0..25_000 {
+            let mut data = sample.clone();
+            for _ in 0..=next() % 4 {
+                let i = next() % data.len();
+                match next() % 4 {
+                    0 => data[i] ^= 1 << (next() % 8),
+                    1 => data[i] = next() as u8,
+                    2 => {
+                        data.remove(i);
+                    }
+                    _ => data.insert(i, next() as u8),
+                }
+            }
+            let _ = sx_read(&data);
+        }
+    }
+}
+
 const SCHEMAS: &str = r#"xmlns:xsd="http://www.w3.org/2001/XMLSchema"
     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
     xmlns:sql="urn:schemas-microsoft-com:xml-sql""#;

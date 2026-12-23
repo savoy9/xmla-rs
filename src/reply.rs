@@ -13,6 +13,8 @@ use std::{
     sync::Arc,
 };
 
+mod sx;
+
 /// Tags the engine puts around model names and customer content in messages.
 const PRIVACY_TAGS: [&str; 8] = [
     "<ccon>", "</ccon>", "<oii>", "</oii>", "<pii>", "</pii>", "<eupi>", "</eupi>",
@@ -55,8 +57,16 @@ struct Fault {
 
 impl<R: Read> ReplyReader<R> {
     pub(crate) fn new(input: R) -> Self {
+        Self::with_xml(Xml::new(input))
+    }
+
+    pub(crate) fn binary(input: R) -> Self {
+        Self::with_xml(Xml::Binary(Box::new(sx::Reader::new(input))))
+    }
+
+    fn with_xml(xml: Xml<R>) -> Self {
         Self {
-            xml: Xml::new(input),
+            xml,
             fields: None,
             rowset_failed: false,
             session_id: None,
@@ -83,6 +93,9 @@ impl<R: Read> ReplyReader<R> {
                         "Session" => self.session_id = attribute(&e, "SessionId")?,
                         "root" => self.rowset_failed = false,
                         "schema" => {
+                            if self.fields.is_some() {
+                                return Err(protocol("a second schema before the rowset ended"));
+                            }
                             let fields = read_schema(&mut self.xml)?;
                             let columns = fields.iter().map(|f| f.column.clone()).collect();
                             self.fields = Some(fields);
@@ -92,7 +105,11 @@ impl<R: Read> ReplyReader<R> {
                             let fields = self.fields.as_deref();
                             let fields =
                                 fields.ok_or_else(|| protocol("a row before its schema"))?;
-                            return Ok(Some(ReplyEvent::Row(read_row(&mut self.xml, fields)?)));
+                            let row = read_row(&mut self.xml, fields)?;
+                            if let Xml::Binary(reader) = &mut self.xml {
+                                reader.end_row();
+                            }
+                            return Ok(Some(ReplyEvent::Row(row)));
                         }
                         "Exception" => self.rowset_failed = true,
                         "Fault" => self.fault = Some(Fault::default()),
@@ -149,6 +166,9 @@ impl<R: Read> ReplyReader<R> {
                 },
                 Event::Eof => {
                     return match self.envelope {
+                        Envelope::Closed if self.fields.is_some() => {
+                            Err(protocol("unclosed rowset"))
+                        }
                         Envelope::Closed => Ok(None),
                         Envelope::Open => Err(protocol("the reply ended early")),
                         Envelope::Expected => Err(protocol("the reply is not a SOAP envelope")),
@@ -170,7 +190,10 @@ pub(crate) struct Reply {
 
 impl Reply {
     /// Reads to the end of the reply. A failure reported by the engine becomes an error.
-    pub(crate) fn read(input: impl Read, impersonated: bool) -> Result<Self> {
+    pub(crate) fn read<'a>(
+        input: impl Into<crate::transport::Body<'a>>,
+        impersonated: bool,
+    ) -> Result<Self> {
         let mut stream = ResultStream::new(input, impersonated);
         let (mut rowsets, mut warnings) = (Vec::new(), Vec::new());
         let mut current = Rowset::default();
@@ -220,9 +243,12 @@ fn protocol(why: impl Into<String>) -> Error {
 }
 
 /// The XML tokenizer and its buffer.
-struct Xml<R> {
-    reader: Reader<BufReader<R>>,
-    buf: Vec<u8>,
+enum Xml<R> {
+    Text {
+        reader: Reader<BufReader<R>>,
+        buf: Vec<u8>,
+    },
+    Binary(Box<sx::Reader<R>>),
 }
 
 impl<R: Read> Xml<R> {
@@ -230,29 +256,34 @@ impl<R: Read> Xml<R> {
         let mut reader = Reader::from_reader(BufReader::with_capacity(1 << 16, input));
         // `<a/>` then arrives as a start and an end, like `<a></a>`.
         reader.config_mut().expand_empty_elements = true;
-        Self {
+        Self::Text {
             reader,
             buf: Vec::new(),
         }
     }
 
     fn next(&mut self) -> Result<Event<'_>> {
-        self.buf.clear();
-        self.reader
-            .read_event_into(&mut self.buf)
-            .map_err(|e| match e {
-                // The transport's own errors come through here. The reader keeps no other reference.
-                quick_xml::Error::Io(e) => match Arc::try_unwrap(e) {
-                    Ok(e) => e.into(),
-                    Err(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
-                },
-                // Its other messages can quote the document, which may hold business data.
-                _ => protocol("the reply is not well-formed XML"),
-            })
+        let (reader, buf) = match self {
+            Self::Binary(reader) => return reader.next(),
+            Self::Text { reader, buf } => (reader, buf),
+        };
+        buf.clear();
+        reader.read_event_into(buf).map_err(|e| match e {
+            // The transport's own errors come through here. The reader keeps no other reference.
+            quick_xml::Error::Io(e) => match Arc::try_unwrap(e) {
+                Ok(e) => e.into(),
+                Err(e) => Error::Io(std::io::Error::new(e.kind(), e.to_string())),
+            },
+            // Its other messages can quote the document, which may hold business data.
+            _ => protocol("the reply is not well-formed XML"),
+        })
     }
 
     /// Reads the text of the element just started, through its end tag.
     fn text(&mut self) -> Result<String> {
+        if let Self::Binary(reader) = self {
+            return reader.text();
+        }
         let mut out = String::new();
         loop {
             match self.next()? {
@@ -281,12 +312,17 @@ impl<R: Read> Xml<R> {
     /// Copies the element just started, through its end tag. The copy has no prefix on its own name,
     /// because the prefix can be declared outside it.
     fn outer_xml(&mut self, start: &BytesStart<'_>) -> Result<String> {
+        let binary = matches!(self, Self::Binary(_));
+        if let Self::Binary(reader) = self {
+            reader.embedded = true;
+        }
         let name = start.local_name().as_ref().to_owned();
         let mut out = Writer::new(Vec::new());
-        let attributes = start.attributes().filter_map(|a| a.ok());
-        out.write_event(Event::Start(
-            BytesStart::new(&name).with_attributes(attributes),
-        ))?;
+        let mut outer = BytesStart::new(&name);
+        for a in start.attributes() {
+            outer.push_attribute(a.map_err(|_| protocol("a malformed attribute"))?);
+        }
+        out.write_event(Event::Start(outer))?;
         let mut depth = 0;
         loop {
             let event = self.next()?;
@@ -298,6 +334,12 @@ impl<R: Read> Xml<R> {
                 _ => {}
             }
             out.write_event(event)?;
+            if binary && out.get_ref().len() > sx::MAX_BYTES {
+                return Err(protocol("oversize XML cell"));
+            }
+        }
+        if let Self::Binary(reader) = self {
+            reader.embedded = false;
         }
         out.write_event(Event::End(BytesEnd::new(&name)))?;
         String::from_utf8(out.into_inner()).map_err(|_| protocol("text that is not UTF-8"))
@@ -307,7 +349,7 @@ impl<R: Read> Xml<R> {
 fn attribute(e: &BytesStart<'_>, local_name: &str) -> Result<Option<String>> {
     for a in e.attributes() {
         let a = a.map_err(|_| protocol("a malformed attribute"))?;
-        if a.key.local_name().as_ref() == local_name {
+        if a.key.local_name().as_ref() == local_name && !a.key.as_ref().starts_with("xmlns:") {
             let value = a.normalized_value(XmlVersion::Implicit1_0);
             let value = value.map_err(|_| protocol("a malformed attribute"))?;
             return Ok(Some(value.into_owned()));
@@ -318,6 +360,7 @@ fn attribute(e: &BytesStart<'_>, local_name: &str) -> Result<Option<String>> {
 
 struct Field {
     element: String,
+    declared: Option<String>,
     column: Column,
     /// The columns of a nested table.
     nested: Vec<Field>,
@@ -335,6 +378,9 @@ fn read_schema<R: Read>(xml: &mut Xml<R>) -> Result<Vec<Field>> {
                 let is_row = e.local_name().as_ref() == "complexType"
                     && attribute(&e, "name")?.as_deref() == Some("row");
                 if is_row {
+                    if fields.is_some() {
+                        return Err(protocol("duplicate row type"));
+                    }
                     fields = Some(read_fields(xml)?);
                 } else {
                     depth += 1;
@@ -353,6 +399,7 @@ fn read_schema<R: Read>(xml: &mut Xml<R>) -> Result<Vec<Field>> {
 /// Reads the columns in a `complexType`, through its end tag.
 fn read_fields<R: Read>(xml: &mut Xml<R>) -> Result<Vec<Field>> {
     let mut fields = Vec::new();
+    let mut elements = std::collections::HashSet::new();
     let mut depth = 0;
     loop {
         match xml.next()? {
@@ -362,13 +409,22 @@ fn read_fields<R: Read>(xml: &mut Xml<R>) -> Result<Vec<Field>> {
                 let name = attribute(&e, "field")?.unwrap_or_else(|| element.clone());
                 let declared = attribute(&e, "type")?;
                 let repeats = attribute(&e, "maxOccurs")?.as_deref() == Some("unbounded");
-                let (data_type, nested) = match (read_nested(xml)?, declared) {
+                if let Xml::Binary(reader) = xml {
+                    if fields.len() >= 16_384 || !elements.insert(element.clone()) {
+                        return Err(protocol("duplicate or excessive columns"));
+                    }
+                    if let Some(t) = &declared {
+                        reader.validate_type(t)?;
+                    }
+                }
+                let (data_type, nested) = match (read_nested(xml)?, declared.as_deref()) {
                     (Some(nested), _) => (ColumnType::Table, nested),
-                    (None, Some(t)) => (ColumnType::from_schema(&t), Vec::new()),
+                    (None, Some(t)) => (ColumnType::from_schema(t), Vec::new()),
                     (None, None) => (ColumnType::Variant, Vec::new()),
                 };
                 let is_list = repeats && data_type != ColumnType::Table;
                 let mut field = Field {
+                    declared,
                     element: element.clone(),
                     column: Column {
                         name: name.clone(),
@@ -383,6 +439,7 @@ fn read_fields<R: Read>(xml: &mut Xml<R>) -> Result<Vec<Field>> {
                         data_type: ColumnType::Table,
                     };
                     field = Field {
+                        declared: None,
                         element,
                         column,
                         nested: vec![field],
@@ -407,6 +464,9 @@ fn read_nested<R: Read>(xml: &mut Xml<R>) -> Result<Option<Vec<Field>>> {
     loop {
         match xml.next()? {
             Event::Start(e) if e.local_name().as_ref() == "complexType" => {
+                if nested.is_some() {
+                    return Err(protocol("duplicate nested type"));
+                }
                 nested = Some(read_fields(xml)?);
             }
             Event::Start(_) => depth += 1,
@@ -420,7 +480,12 @@ fn read_nested<R: Read>(xml: &mut Xml<R>) -> Result<Option<Vec<Field>>> {
 
 /// Reads the cells of a row, through its end tag. A missing cell is blank.
 fn read_row<R: Read>(xml: &mut Xml<R>, fields: &[Field]) -> Result<Vec<Value>> {
+    let binary = matches!(xml, Xml::Binary(_));
+    if let Xml::Binary(reader) = xml {
+        reader.charge(std::mem::size_of::<Value>() * fields.len())?;
+    }
     let mut row = vec![Value::Blank; fields.len()];
+    let mut nils = Vec::new();
     let mut expected = 0;
     loop {
         match xml.next()? {
@@ -439,7 +504,7 @@ fn read_row<R: Read>(xml: &mut Xml<R>, fields: &[Field]) -> Result<Vec<Value>> {
                 let field = &fields[i];
                 if field.column.data_type == ColumnType::Table {
                     let nested = if field.is_list {
-                        vec![read_cell(xml, &e, &field.nested[0].column)?]
+                        vec![read_cell(xml, &e, &field.nested[0])?]
                     } else {
                         read_row(xml, &field.nested)?
                     };
@@ -447,19 +512,29 @@ fn read_row<R: Read>(xml: &mut Xml<R>, fields: &[Field]) -> Result<Vec<Value>> {
                     if let Value::Table(table) = &mut row[i] {
                         table.rows.push(nested);
                     } else {
+                        if let Xml::Binary(reader) = xml {
+                            for f in &field.nested {
+                                reader
+                                    .charge(f.column.name.len() + std::mem::size_of::<Column>())?;
+                            }
+                        }
                         let columns = field.nested.iter().map(|f| f.column.clone()).collect();
                         row[i] = Value::Table(Rowset {
                             columns,
                             rows: vec![nested],
                         });
                     }
-                } else if row[i] == Value::Blank {
-                    row[i] = read_cell(xml, &e, &field.column)?;
+                } else if row[i] == Value::Blank && !nils.contains(&i) {
+                    row[i] = read_cell(xml, &e, field)?;
+                    if row[i] == Value::Blank {
+                        nils.push(i);
+                    }
                 } else {
-                    return Err(protocol(format!("column {:?} repeats", field.column.name)));
+                    return Err(protocol("a scalar column repeats"));
                 }
             }
             Event::End(_) => return Ok(row),
+            Event::Text(_) if binary => return Err(protocol("a value outside a cell")),
             Event::Eof => return Err(protocol("the reply ended early")),
             _ => {}
         }
@@ -467,7 +542,20 @@ fn read_row<R: Read>(xml: &mut Xml<R>, fields: &[Field]) -> Result<Vec<Value>> {
 }
 
 /// Reads one plain value, through its end tag.
-fn read_cell<R: Read>(xml: &mut Xml<R>, start: &BytesStart<'_>, column: &Column) -> Result<Value> {
+fn read_cell<R: Read>(xml: &mut Xml<R>, start: &BytesStart<'_>, field: &Field) -> Result<Value> {
+    if let Xml::Binary(reader) = xml {
+        if reader.is_nil(start)? {
+            return Ok(Value::Blank);
+        }
+        if field.column.data_type == ColumnType::Xml {
+            if attribute(start, "type")?.is_some() {
+                return Err(protocol("unexpected XML cell type override"));
+            }
+            return Ok(Value::Xml(xml.outer_xml(start)?));
+        }
+        return reader.cell(start, field);
+    }
+    let column = &field.column;
     if attribute(start, "nil")?.is_some_and(|v| v == "true" || v == "1") {
         xml.text()?;
         return Ok(Value::Blank);

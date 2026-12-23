@@ -8,8 +8,7 @@ use crate::{
     ConnectOptions, Encoding, Error, Result,
     reply::{Reply, find_text},
     soap::Request,
-    transport::{Route, Transport},
-    xpress::XpressReader,
+    transport::{Body, Route, Transport},
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use std::{
@@ -139,6 +138,8 @@ impl<S: Read + Write + Send, C: Security> Transport for TcpTransport<S, C> {
         let options = match request.encoding {
             Encoding::Plain => dime::NEGOTIATED,
             Encoding::Xpress => dime::NEGOTIATED | dime::XPRESS_REPLY,
+            Encoding::Sx => dime::NEGOTIATED | dime::SX_REPLY,
+            Encoding::SxXpress => dime::NEGOTIATED | dime::SX_REPLY | dime::XPRESS_REPLY,
         };
         let mut sealed = Vec::with_capacity(request.envelope.len() + 1024);
         for chunk in request.envelope.as_bytes().chunks(BLOCK) {
@@ -159,20 +160,16 @@ impl<S: Read + Write + Send, C: Security> Transport for TcpTransport<S, C> {
         self.is_ready
     }
 
-    fn reply(&mut self) -> Result<Box<dyn Read + '_>> {
+    fn reply(&mut self) -> Result<Body<'_>> {
         let message = MessageReader::new(&mut self.stream, &mut self.is_ready)?;
-        let is_compressed = message.kind().contains("xpress");
+        let encoding = Encoding::from_content_type(message.kind())?;
         let body = Decrypt {
             inner: message,
             security: &mut self.security,
             data: vec![],
             pos: 0,
         };
-        Ok(if is_compressed {
-            Box::new(XpressReader::new(body))
-        } else {
-            Box::new(body)
-        })
+        Ok(Body::decode(encoding, body))
     }
 }
 
@@ -342,6 +339,28 @@ mod tests {
         </root></Body></Envelope>";
 
     #[test]
+    fn actual_reply_type_wins_without_resending() {
+        let replies = vec![handshake("challenge"), handshake(""), sealed(REPLY, 9)];
+        let (mut tcp, sent) = sign_in(replies, true).unwrap();
+        let mut req = request("q");
+        req.encoding = Encoding::SxXpress;
+        tcp.send(&req).unwrap();
+        let reply = Reply::read(tcp.reply().unwrap(), false).unwrap();
+        assert_eq!(reply.rowsets[0].rows.len(), 2);
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[2][12], 0x19);
+        for kind in [b"bad/type", b"fake/sxx"] {
+            let mut wrong = sealed(REPLY, 9);
+            wrong[16..24].copy_from_slice(kind);
+            let (mut tcp, _) =
+                sign_in(vec![handshake("challenge"), handshake(""), wrong], true).unwrap();
+            tcp.send(&req).unwrap();
+            assert!(matches!(tcp.reply(), Err(Error::Protocol(_))));
+        }
+    }
+
+    #[test]
     fn requests_and_replies_span_blocks() {
         let replies = vec![
             handshake("challenge"),
@@ -391,7 +410,9 @@ mod tests {
         exchange(&mut transport, "whole").unwrap();
         assert!(transport.is_ready());
         transport.send(&request("first")).unwrap();
-        let mut body = transport.reply().unwrap();
+        let Body::Text(mut body) = transport.reply().unwrap() else {
+            panic!()
+        };
         body.read_exact(&mut [0; 100]).unwrap();
         drop(body);
         assert!(!transport.is_ready());

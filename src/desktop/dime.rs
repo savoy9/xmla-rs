@@ -9,6 +9,8 @@ const LAST: u8 = 2;
 
 /// Set in the options once the two sides have agreed on capabilities.
 pub(super) const NEGOTIATED: u8 = 1;
+/// Set in the options to ask for binary XML replies.
+pub(super) const SX_REPLY: u8 = 8;
 /// Set in the options to ask for compressed replies.
 pub(super) const XPRESS_REPLY: u8 = 16;
 

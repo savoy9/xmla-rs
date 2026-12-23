@@ -18,7 +18,7 @@ What works on both targets:
 - Cancelling a running query from another thread
 - Any Discover request, returned as typed rows
 - Tables, columns, measures and other model metadata as Rust structs
-- Plain and compressed replies
+- Text and binary XML replies, with or without compression
 - Results of any size, read row by row as they arrive
 - Connections that outlive their first access token
 - Retries when the service is throttling or a connection drops
@@ -144,6 +144,40 @@ An error can still arrive after good rows, so treat a rowset as complete only on
 its `RowsetEnd` arrives. You can stop reading at any time and use the connection
 again.
 
+### Binary XML
+
+For large reads, request compressed binary XML when opening a connection:
+
+```rust
+use xmla_rs::{ConnectOptions, Encoding};
+
+let options = ConnectOptions::default().encoding(Encoding::SxXpress);
+```
+
+The default is still compressed text XML (`Encoding::Xpress`). On Desktop,
+compressed binary cut total time by 27–39% in paired reads of 100,000 rows
+with three columns. It didn't consistently improve time to the first row.
+Uncompressed binary (`Encoding::Sx`) was slower than compressed text for text
+columns. We verified compressed binary on small service queries, not service
+throughput.
+
+The driver reads the format the engine actually sends. A supported downgrade
+doesn't replay the request. Unknown formats, unsupported binary tokens and
+incompatible values are errors, not a reason to retry as text.
+
+The schema determines cell types. In a variant column, each cell has its own
+type. Currency stays exact, dates use the same microsecond representation as
+text XML, and a blank is not an empty string. Doubles keep the sign sent by
+the engine: binary XML can carry `-0.0` where text XML sends `0`. Embedded
+Discover XML can differ in namespace declarations and scalar formatting.
+
+The [binary reader](src/reply/sx.rs) accepts the XMLA subset of MS-BINXML v1.
+It limits nesting to 64 elements, attributes to 256 per element, and columns
+to 16,384 per table. String and binary payloads, embedded XML and the name
+tables each have a 16 MiB limit. A 64 MiB decoding budget applies separately
+to each row (including nested tables) and to envelope and schema markup.
+There is no row count limit. See [ADR 4](docs/adr/0004-decode-binary-xml-in-the-driver.md).
+
 ### Retries
 
 On the service, the driver sends a request again when the service is throttling,
@@ -174,7 +208,14 @@ A session can still end early, for example when the engine moves the model. Then
 cargo fmt --check
 cargo clippy --all-targets
 cargo test
+cargo test --release --lib sx_mutations -- --ignored
 ```
+
+The ignored `desktop_binary_parity` test compares both binary modes with
+plain XML. `service_binary_constants` checks compressed binary values and
+a late error in two small queries with retries disabled. Use the environment
+variables in [AGENTS.md](AGENTS.md) and select that single test for a service
+smoke check.
 
 The ignored `view_as` tests read **only a dedicated synthetic Desktop model**.
 Use two calculated tables with no relationships:
