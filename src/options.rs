@@ -1,6 +1,6 @@
 //! Connection settings.
 
-use crate::{Retry, view_as::ViewAs};
+use crate::{Retry, service::LastRoute, view_as::ViewAs};
 use std::{fmt, sync::Arc, time::Duration};
 
 /// Preferred reply format. The engine can answer in another supported format.
@@ -21,8 +21,12 @@ pub enum Encoding {
 }
 
 /// Settings for a [`Connection`](crate::Connection).
+///
+/// Clones share one in-memory service resolution, including credentials. It can be
+/// reused for up to one minute. Use fresh options to force a new lookup.
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
+    pub(crate) last_route: LastRoute,
     pub(crate) encoding: Encoding,
     pub(crate) timeout: Duration,
     pub(crate) application_name: Option<String>,
@@ -46,6 +50,7 @@ impl Default for ConnectOptions {
     /// retry, and no repeated queries.
     fn default() -> Self {
         Self {
+            last_route: LastRoute::default(),
             encoding: Encoding::default(),
             timeout: Duration::from_secs(600),
             application_name: None,

@@ -18,6 +18,10 @@ impl AccessToken {
     pub(crate) fn header(&self, scheme: &str) -> String {
         format!("{scheme} {}", self.0.trim())
     }
+
+    pub(crate) fn same_token(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
 }
 
 impl fmt::Debug for AccessToken {

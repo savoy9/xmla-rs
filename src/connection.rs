@@ -30,6 +30,10 @@ impl Connection {
     /// `tokens` is asked for a new token whenever the last one is about to expire, so the
     /// connection can outlive it. An [`AccessToken`](crate::AccessToken) works too if the
     /// connection won't live that long.
+    ///
+    /// Reuse the same [`ConnectOptions`] or a clone for faster reopens. Each call starts
+    /// a new session and asks for a token. Only an exact token, workspace, model and timeout
+    /// match can reuse the previous resolution. View As always resolves afresh.
     pub fn service(
         workspace: &str,
         model: &str,
@@ -37,9 +41,7 @@ impl Connection {
         options: &ConnectOptions,
     ) -> Result<Self> {
         options.view_as.validate()?;
-        let retrier = Retrier::new(options);
-        let route = service::route(workspace, model, Box::new(tokens), options, &retrier)?;
-        Self::open(Arc::new(route), Some(model.to_owned()), options, retrier)
+        service::connect(workspace, model, Arc::new(tokens), options)
     }
 
     /// Connects to a local Power BI Desktop as the current Windows user.

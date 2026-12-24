@@ -55,6 +55,17 @@ last token expires. For Desktop,
 `find_desktop_instances()` returns the ports of running copies and
 `Connection::desktop(port, &options)` signs in as the current Windows user.
 
+For many small service queries, keep the connection open. The driver sends the
+service's routing hint back on the next request on that transport. If you need
+a new session, reuse the same `ConnectOptions` or a clone. Each open asks your
+token source again. For up to one minute, an exact match on token, workspace,
+model and timeout can skip the lookups and reuse the HTTPS pool and capacity
+token, never the session. View As always starts from a fresh lookup.
+
+The options keep one resolution, including both tokens, in memory until it is
+replaced or the last holder is dropped. A missing expiry or less than two minutes
+remaining prevents reuse. Use fresh options to force discovery after a move.
+
 [`examples/xmla.rs`](examples/xmla.rs) does all of this from the command line:
 
 ```powershell
