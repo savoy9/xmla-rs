@@ -629,6 +629,93 @@ mod tests {
         ))
     }
 
+    fn catalogs(rows: &str) -> Act {
+        xml(&format!(
+            "<root><schema><complexType name=\"row\"><element name=\"DATABASE_ID\" \
+             type=\"string\"/><element name=\"CATALOG_NAME\" type=\"string\"/></complexType></schema>\
+             {rows}</root>"
+        ))
+    }
+
+    const MODEL: &str =
+        "<row><DATABASE_ID>a&amp;b</DATABASE_ID><CATALOG_NAME>Model</CATALOG_NAME></row>";
+
+    #[test]
+    fn clear_cache_targets_the_catalog_id_and_never_repeats_an_uncertain_clear() {
+        let fake = Fake::with(
+            vec![xml(EMPTY), catalogs(MODEL), HangUp],
+            ConnectOptions::default().repeat_queries(true),
+            |_| unreachable!(),
+        );
+        let error = fake.connect().unwrap().clear_cache().unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Network {
+                may_have_run: true,
+                ..
+            }
+        ));
+        let requests: Vec<_> = fake.received.try_iter().map(|(_, body)| body).collect();
+        assert!(requests[1].contains("DBSCHEMA_CATALOGS"));
+        assert!(requests[1].contains("<CATALOG_NAME>Model</CATALOG_NAME>"));
+        assert!(requests[2].contains("SessionId=\"S1\""));
+        assert!(requests[2].contains(
+            "<Command><ClearCache xmlns=\"http://schemas.microsoft.com/analysisservices/2003/engine\">\
+             <Object><DatabaseID>a&amp;b</DatabaseID></Object></ClearCache></Command>"
+        ));
+        assert!(fake.retries().is_empty());
+    }
+
+    #[test]
+    fn clear_cache_never_guesses_the_database() {
+        for reply in [
+            roles("Reader"),
+            catalogs(""),
+            catalogs("<row><CATALOG_NAME>Model</CATALOG_NAME></row>"),
+            catalogs(&MODEL.replace("a&amp;b", "  ")),
+            catalogs(&MODEL.replace("Model", "Other")),
+            catalogs(&MODEL.repeat(2)),
+        ] {
+            let fake = Fake::new(vec![xml(EMPTY), reply, xml(EMPTY)]);
+            assert!(matches!(
+                fake.connect().unwrap().clear_cache(),
+                Err(Error::Protocol(_))
+            ));
+            assert_eq!(fake.received.try_iter().count(), 2);
+        }
+    }
+
+    #[test]
+    fn clear_cache_returns_the_engine_refusal_in_the_impersonated_session() {
+        let fake = Fake::with(
+            vec![
+                xml(EMPTY),
+                user("reader@example.invalid"),
+                roles("Reader"),
+                catalogs(MODEL),
+                xml(
+                    "<root><Messages><Error ErrorCode=\"42\" Description=\"denied to reader@example.invalid\"/></Messages></root>",
+                ),
+            ],
+            ConnectOptions::default()
+                .roles(["Reader"])
+                .effective_user("reader@example.invalid"),
+            |_| unreachable!(),
+        );
+        let error = fake.connect().unwrap().clear_cache().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("ClearCache failed under the effective user or roles")
+        );
+        assert!(!error.to_string().contains("reader@example.invalid"));
+        assert!(matches!(error, Error::Server(e) if e.primary().unwrap().code == Some(42)));
+        let (_, request) = fake.received.try_iter().last().unwrap();
+        assert!(request.contains("<ClearCache "));
+        assert!(request.contains("SessionId=\"S1\""));
+        assert!(request.contains("<EffectiveUserName>reader@example.invalid</EffectiveUserName>"));
+    }
+
     #[test]
     fn a_dynamic_role_can_be_followed_by_the_confirmed_user_but_not_another_role() {
         for (list, success) in [

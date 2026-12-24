@@ -114,6 +114,7 @@ impl Trace {
         session: &str,
         classes: &[EventClass],
         catalog: Rowset,
+        before_create: impl FnOnce(&str) -> Result<()>,
     ) -> Result<Self> {
         let id = format!("{PREFIX}{}", ActivityId::new_v4());
         let create = metadata::create(
@@ -123,6 +124,7 @@ impl Trace {
             classes,
             catalog,
         )?;
+        before_create(&id)?;
         let registration = Arc::new(Registration {
             id,
             route,
