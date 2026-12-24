@@ -48,6 +48,8 @@ pub enum Error {
     UntrustedHost(String),
     /// The reply is not what the protocol describes.
     Protocol(String),
+    /// Discard the measurement. The trace ended, timed out or is missing events.
+    IncompleteTrace(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -74,6 +76,7 @@ impl fmt::Display for Error {
             Self::SignIn(why) => write!(f, "sign-in failed: {why}"),
             Self::UntrustedHost(host) => write!(f, "refused to contact untrusted host {host:?}"),
             Self::Protocol(why) => write!(f, "unexpected reply: {why}"),
+            Self::IncompleteTrace(why) => write!(f, "incomplete trace: {why}"),
         }
     }
 }

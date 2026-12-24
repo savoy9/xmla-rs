@@ -1,7 +1,7 @@
 //! Tests against real engines. They are ignored by default; see "Live tests" in `AGENTS.md`.
 //!
-//! They only read, and no query needs the model's data. Failure messages can contain metadata from
-//! the target, so don't paste them into a public place.
+//! Only the separately opted-in trace tests create temporary server objects. No query needs the
+//! model's data. Failure messages can contain metadata from the target, so keep them private.
 
 use base64::{Engine as _, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde_json::{Value as Json, json};
@@ -151,6 +151,83 @@ fn options() -> ConnectOptions {
 
 fn az_token() -> Result<AccessToken, String> {
     Ok(AccessToken::new(token()))
+}
+
+fn trace_round_trip(target: Target) -> xmla_rs::Result<()> {
+    use xmla_rs::trace::{ActivityId, EventClass::*};
+    let options = ConnectOptions::default()
+        .application_name(ActivityId::new_v4().to_string())
+        .timeout(Duration::from_secs(60));
+    let mut c = match target {
+        Target::Desktop { port } => connect_desktop(port, &options)?,
+        Target::Service { workspace, model } => {
+            Connection::service(&workspace, &model, az_token, &options)?
+        }
+    };
+    let mut trace = c.start_trace(&[
+        QueryBegin,
+        QueryEnd,
+        VertiPaqSeQueryBegin,
+        VertiPaqSeQueryEnd,
+        VertiPaqSeQueryCacheMatch,
+        VertiPaqSeQueryCacheMiss,
+        DirectQueryBegin,
+        DirectQueryEnd,
+        AggregateTableRewriteQuery,
+        ExecutionMetrics,
+        DaxQueryPlan,
+    ])?;
+    let id = trace.id().to_owned();
+    assert!(
+        c.traces()?
+            .iter()
+            .any(|t| t.id == id && t.is_driver_trace())
+    );
+    for query in ["EVALUATE {1}", "EVALUATE {2}"] {
+        let activity = ActivityId::new_v4();
+        c.query_with_activity(query, activity)?;
+        let events = trace.query_events(activity, Duration::from_secs(30))?;
+        assert!(
+            events
+                .iter()
+                .any(|e| e.class == DaxQueryPlan && e.text_data().is_some())
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.class == ExecutionMetrics && e.text_data().is_some())
+        );
+        let end = events.iter().find(|e| e.class == QueryEnd).unwrap();
+        assert!(end.start_time().is_some() && end.end_time().is_some());
+        assert!(end.duration().is_some() && end.cpu_time().is_some());
+        assert!(end.session_id().is_some() && end.subclass().is_some());
+    }
+    trace.stop()?;
+    let dropped = c.start_trace(&[QueryBegin, QueryEnd])?;
+    let dropped_id = dropped.id().to_owned();
+    drop(dropped);
+    let cancelled = c.start_trace(&[QueryBegin])?;
+    let cancelled_id = cancelled.id().to_owned();
+    c.delete_trace(&cancelled_id)?;
+    drop(cancelled);
+    assert!(
+        !c.traces()?
+            .iter()
+            .any(|t| t.id == id || t.id == dropped_id || t.id == cancelled_id)
+    );
+    c.close()
+}
+
+#[test]
+#[ignore = "creates temporary traces on the configured service model"]
+fn trace_remote() -> xmla_rs::Result<()> {
+    trace_round_trip(Target::service())
+}
+
+#[test]
+#[ignore = "creates temporary traces on the configured Desktop model"]
+fn trace_local() -> xmla_rs::Result<()> {
+    trace_round_trip(Target::desktop())
 }
 
 #[cfg(windows)]

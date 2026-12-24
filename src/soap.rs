@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 pub(crate) const XMLA: &str = "urn:schemas-microsoft-com:xml-analysis";
 pub(crate) const SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
-const ENGINE: &str = "http://schemas.microsoft.com/analysisservices/2003/engine";
+pub(crate) const ENGINE: &str = "http://schemas.microsoft.com/analysisservices/2003/engine";
 
 /// The two XMLA methods.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +77,20 @@ impl Context {
     }
 
     pub(crate) fn statement(&self, session: Session<'_>, text: &str) -> Request {
-        self.execute(session, &format!("<Statement>{}</Statement>", escape(text)))
+        self.statement_with_activity(session, text, None)
+    }
+
+    pub(crate) fn statement_with_activity(
+        &self,
+        session: Session<'_>,
+        text: &str,
+        activity: Option<&str>,
+    ) -> Request {
+        self.execute_with_activity(
+            session,
+            &format!("<Statement>{}</Statement>", escape(text)),
+            activity,
+        )
     }
 
     /// Cancels whatever the session is running.
@@ -88,8 +101,17 @@ impl Context {
         )
     }
 
-    fn execute(&self, session: Session<'_>, command: &str) -> Request {
-        let properties = self.properties(session);
+    pub(crate) fn execute(&self, session: Session<'_>, command: &str) -> Request {
+        self.execute_with_activity(session, command, None)
+    }
+
+    fn execute_with_activity(
+        &self,
+        session: Session<'_>,
+        command: &str,
+        activity: Option<&str>,
+    ) -> Request {
+        let properties = self.properties(session, activity);
         self.request(
             Method::Execute,
             session,
@@ -113,7 +135,7 @@ impl Context {
             }
             let _ = write!(restrictions, "<{name}>{}</{name}>", escape(value));
         }
-        let properties = self.properties(session);
+        let properties = self.properties(session, None);
         Ok(self.request(
             Method::Discover,
             session,
@@ -159,7 +181,7 @@ impl Context {
         }
     }
 
-    fn properties(&self, session: Session<'_>) -> String {
+    fn properties(&self, session: Session<'_>, activity: Option<&str>) -> String {
         let mut list = String::new();
         let mut add = |name: &str, value: &str| {
             let _ = write!(list, "<{name}>{}</{name}>", escape(value));
@@ -180,6 +202,13 @@ impl Context {
         }
         if let Some(name) = &self.options.application_name {
             add("SspropInitAppName", name);
+        }
+        if let Some(id) = activity {
+            add("DbpropMsmdActivityID", id);
+            // Desktop replaces both IDs unless the request ID is supplied too.
+            if self.catalog.is_none() {
+                add("DbpropMsmdRequestID", id);
+            }
         }
         add("Timeout", &self.options.timeout_seconds().to_string());
         add("Format", "Tabular");
@@ -202,7 +231,7 @@ fn is_plain_name(name: &str) -> bool {
 
 /// Escapes text for an element or a quoted attribute. A carriage return needs a reference, because
 /// XML readers turn a literal one into a line feed.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

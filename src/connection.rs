@@ -6,6 +6,7 @@ use crate::{
     service,
     soap::{Context, Request, Session},
     tmschema::MetadataRow,
+    trace::{self, ActivityId, EventClass, Trace, TraceInfo},
     transport::{Route, Transport, exchange, stream},
 };
 use std::sync::Arc;
@@ -130,8 +131,23 @@ impl Connection {
     /// The text goes to the engine unchanged, and an engine also accepts other statements here.
     /// Don't pass text from a source you wouldn't trust with your permissions on the model.
     pub fn query(&mut self, dax: &str) -> Result<QueryResult> {
-        let request = self.query_request(dax);
-        let attempts = self.canceller.retrier.start(self.query_repeat());
+        self.run(self.query_request(dax), self.query_repeat())
+    }
+
+    /// Runs a query with a caller-chosen activity ID for [`Trace::query_events`].
+    /// Use a fresh [`ActivityId::new_v4()`] for each call. Never repeats a query
+    /// that may have run, even with `repeat_queries` enabled.
+    pub fn query_with_activity(&mut self, dax: &str, activity: ActivityId) -> Result<QueryResult> {
+        let request = self.context.statement_with_activity(
+            Session::Use(&self.canceller.session),
+            dax,
+            Some(&activity.to_string()),
+        );
+        self.run(request, Repeat::IfNotRun)
+    }
+
+    fn run(&mut self, request: Request, repeat: Repeat) -> Result<QueryResult> {
+        let attempts = self.canceller.retrier.start(repeat);
         let reply = exchange(
             ready(&mut self.transport, &self.canceller)?,
             &request,
@@ -221,6 +237,54 @@ impl Connection {
     /// [`Error::Server`] for which [`is_unavailable`](crate::ServerError::is_unavailable) is true.
     pub fn metadata<T: MetadataRow>(&mut self) -> Result<Vec<T>> {
         T::from_rowset(self.discover(&DiscoverRequest::new(T::ROWSET))?)
+    }
+
+    /// Starts a short-lived engine trace of this session on a separate transport.
+    /// For ExecutionMetrics, set a unique [`ConnectOptions::application_name`]
+    /// when connecting. See [`trace`] for the filter and lifetime.
+    pub fn start_trace(&mut self, classes: &[EventClass]) -> Result<Trace> {
+        self.check_trace_access()?;
+        let catalog = self.discover(&DiscoverRequest::new("DISCOVER_TRACE_EVENT_CATEGORIES"))?;
+        Trace::start(
+            self.canceller.route.clone(),
+            &self.context,
+            &self.canceller.session,
+            classes,
+            catalog,
+        )
+    }
+
+    /// Lists trace IDs and names visible to this connection, including other clients' traces.
+    pub fn traces(&mut self) -> Result<Vec<TraceInfo>> {
+        self.check_trace_access()?;
+        // The service can deny DISCOVER_TRACES even to a workspace admin.
+        let metadata = self.discover(
+            &DiscoverRequest::new("DISCOVER_XML_METADATA")
+                .restrict("ObjectExpansion", "ExpandObject"),
+        )?;
+        trace::list(metadata)
+    }
+
+    /// Stops and removes one trace by ID. Rejects objects whose current name and ID
+    /// do not both match this driver's naming convention. Check that the owner is gone first.
+    pub fn delete_trace(&mut self, id: &str) -> Result<()> {
+        if !self
+            .traces()?
+            .iter()
+            .any(|t| t.id == id && t.is_driver_trace())
+        {
+            return Err(Error::InvalidInput("not an existing xmla-rs trace".into()));
+        }
+        trace::delete(&*self.canceller.route, &self.context, id)
+    }
+
+    fn check_trace_access(&self) -> Result<()> {
+        if self.context.options.view_as.enabled() {
+            return Err(Error::InvalidInput(
+                "traces require a connection without impersonation".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns a handle that can stop this connection's queries from another thread.

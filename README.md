@@ -22,8 +22,7 @@ What works on both targets:
 - Results of any size, read row by row as they arrive
 - Connections that outlive their first access token
 - Retries when the service is throttling or a connection drops
-
-Traces come later.
+- Live engine traces filtered to your queries
 
 The driver returns rows, rowsets and events. It does not interpret DAX or
 models; that belongs to the caller.
@@ -125,6 +124,63 @@ let functions = match connection.metadata::<Function>() {
 The [`tmschema`](src/tmschema.rs) module lists what it covers. Use `discover` for the
 rest.
 
+### Engine traces
+
+Use one query session per trace. For `ExecutionMetrics`, give it a unique
+application name: the service supplies no session ID on those events. The
+trace accepts the session **or** that name. Reusing the name can capture
+someone else's queries. Tracing isn't available under View As.
+
+```rust
+use std::time::Duration;
+use xmla_rs::trace::{ActivityId, EventClass::*};
+
+let options = ConnectOptions::default().application_name(ActivityId::new_v4().to_string());
+let mut connection = Connection::service(workspace, model, tokens, &options)?;
+let mut trace = connection.start_trace(&[
+    QueryBegin, QueryEnd, VertiPaqSeQueryBegin, VertiPaqSeQueryEnd,
+    VertiPaqSeQueryCacheMatch, DirectQueryBegin, DirectQueryEnd,
+    AggregateTableRewriteQuery, ExecutionMetrics, DaxQueryPlan,
+])?;
+let activity = ActivityId::new_v4();
+let rows = connection.query_with_activity("EVALUATE {1}", activity)?;
+let events = trace.query_events(activity, Duration::from_secs(30))?;
+trace.stop()?;
+```
+
+The subscription reads on another connection while the query runs. The
+result can arrive seconds before the last events. Use a new activity ID
+for each query. `query_events` matches that ID on QueryBegin and uses the
+engine's RequestID for storage events, which have their own ActivityIDs.
+It waits for QueryEnd and, if selected, ExecutionMetrics. For other selections
+or to process events as they arrive, use `trace.recv_timeout` instead and
+check the boundaries yourself. `TraceEvent::fields` returns every raw column.
+**Never log the fields.** They can include DAX, model data and identities.
+
+Discard a measurement on any error. The driver requests a
+[non-dropping trace](https://learn.microsoft.com/en-us/openspecs/sql_server_protocols/ms-ssas/20515850-a7c8-4fea-9649-b9a787243741)
+(`Audit`), which can slow the engine. Keep traces short. A full client buffer,
+warning, unexpected class or early end fails the subscription. `query_events`
+also rejects mixed requests and unmatched storage begin/end events if both
+classes were selected. There's no sequence number to prove an optional event
+or a whole pair was emitted. Check any required fields and compare the events
+with the reported work before computing timings. A missing value isn't zero.
+
+`stop` deletes the trace and reports errors. It does not stop the query;
+use the connection's `canceller` for that. Dropping the trace attempts the
+same cleanup, including on an early return. A killed process or failed delete
+can leave a trace behind. The five-minute stop time isn't deletion. Save
+`trace.id()` to identify your own trace. On reconnect, `connection.traces()`
+lists visible objects. Only call `connection.delete_trace(id)` for a known
+abandoned trace. It checks that the ID and name both match `xmla-rs-<uuid>`;
+another process may still be using a trace with that prefix.
+
+Both Desktop and the service returned query boundaries, DAX plans and
+metrics. On a Direct Lake model the service also returned VertiPaq begin,
+end and cache match events. It offered no separate Direct Lake class.
+DirectQuery and aggregate rewrite subscriptions were accepted but we didn't
+exercise those paths. The minimum service permission is unknown.
+
 ### Large results
 
 `query` and `discover` return the whole result. `query_stream` and `discover_stream`
@@ -216,6 +272,14 @@ plain XML. `service_binary_constants` checks compressed binary values and
 a late error in two small queries with retries disabled. Use the environment
 variables in [AGENTS.md](AGENTS.md) and select that single test for a service
 smoke check.
+
+The ignored trace tests **create and delete temporary server traces**.
+With the same target variables set, run only on an approved model:
+
+```powershell
+cargo test --test live -- --ignored trace_local
+cargo test --test live -- --ignored trace_remote
+```
 
 The ignored `view_as` tests read **only a dedicated synthetic Desktop model**.
 Use two calculated tables with no relationships:

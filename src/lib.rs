@@ -32,6 +32,7 @@ mod soap;
 mod stream;
 pub mod tmschema;
 mod token;
+pub mod trace;
 mod transport;
 mod value;
 mod view_as;
