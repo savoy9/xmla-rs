@@ -22,6 +22,7 @@ const TRUSTED: [&str; 3] = [
 ];
 
 /// Where to send XMLA requests for one model, and what to send with them.
+#[derive(Clone)]
 pub(super) struct Endpoint {
     pub(super) url: String,
     pub(super) headers: Vec<(&'static str, String)>,
@@ -30,6 +31,7 @@ pub(super) struct Endpoint {
 }
 
 /// Proof to the capacity that the caller may use the model. Never print it.
+#[derive(Clone)]
 pub(super) struct Credential {
     /// The value of the `Authorization` header.
     pub(super) authorization: String,

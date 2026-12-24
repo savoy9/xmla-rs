@@ -18,7 +18,7 @@ use std::{
 use ureq::{
     Agent, Body,
     config::ConfigBuilder,
-    http::Response,
+    http::{HeaderValue, Response},
     tls::{RootCerts, TlsConfig},
     typestate::AgentScope,
 };
@@ -173,8 +173,9 @@ fn network(step: &'static str, e: ureq::Error) -> Error {
 }
 
 const XMLA_STEP: &str = "XMLA request";
+const ROUTING_HINT: &str = "x-ms-routing-hint";
 /// How long before a token expires to replace it.
-const RENEW_EARLY: Duration = Duration::from_secs(120);
+pub(super) const RENEW_EARLY: Duration = Duration::from_secs(120);
 /// The shortest time between two early renewals.
 const RENEW_PAUSE: Duration = Duration::from_secs(30);
 
@@ -235,6 +236,7 @@ impl Route for HttpRoute {
         Ok(Box::new(HttpTransport {
             service: self.0.clone(),
             reply: None,
+            routing_hint: None,
         }))
     }
 }
@@ -266,7 +268,12 @@ impl Service {
         self.renew(Repeat::Never).unwrap_or(current)
     }
 
-    fn post(&self, request: &Request, authorization: &str) -> Result<Response<Body>> {
+    fn post(
+        &self,
+        request: &Request,
+        authorization: &str,
+        routing_hint: Option<HeaderValue>,
+    ) -> Result<Response<Body>> {
         let flags = match request.encoding {
             Encoding::Plain => "0,0,0,0,0",
             Encoding::Xpress => "1,0,0,0,1",
@@ -286,6 +293,9 @@ impl Service {
             .header("x-ms-xmlacaps-negotiation-flags", flags);
         for (name, value) in &self.endpoint.headers {
             post = post.header(*name, value);
+        }
+        if let Some(hint) = routing_hint {
+            post = post.header(ROUTING_HINT, hint);
         }
         let mut reply = post
             .send(&request.envelope)
@@ -322,6 +332,9 @@ impl Service {
 struct HttpTransport {
     service: Arc<Service>,
     reply: Option<Response<Body>>,
+    // ADOMD.NET echoes this opaque response header. Keep it off other sessions,
+    // including the separate transports used for traces and cancellation.
+    routing_hint: Option<HeaderValue>,
 }
 
 impl Transport for HttpTransport {
@@ -330,7 +343,7 @@ impl Transport for HttpTransport {
         let service = &*self.service;
         let call = service.retrier.start(Repeat::Never);
         let used = service.authorization();
-        let reply = match service.post(request, &used) {
+        let reply = match service.post(request, &used, self.routing_hint.take()) {
             Err(cause @ Error::Http { status: 401, .. }) => {
                 // Another transport may have renewed it in the meantime.
                 let current = service.access().authorization.clone();
@@ -346,11 +359,13 @@ impl Transport for HttpTransport {
                     delay: Duration::ZERO,
                     may_have_run: false,
                 });
-                service.post(request, &new)
+                service.post(request, &new, None)
             }
             other => other,
         };
-        self.reply = Some(reply?);
+        let reply = reply?;
+        self.routing_hint = reply.headers().get(ROUTING_HINT).cloned();
+        self.reply = Some(reply);
         Ok(())
     }
 
@@ -865,6 +880,171 @@ mod tests {
             assert!(body.contains("<Capability>sx</Capability><Capability>xpress</Capability>"));
         }
         assert!(fake.retries.try_recv().is_err());
+    }
+
+    #[test]
+    fn reopens_start_new_sessions_and_only_reuse_the_same_callers_location() {
+        let started = |id| {
+            Reply(200, XML, format!("<Envelope><Header><Session SessionId=\"{id}\"/></Header><Body>{EMPTY}</Body></Envelope>").into_bytes())
+        };
+        let fake = Fake::new(vec![
+            started("a"),
+            xml(EMPTY),
+            started("b"),
+            xml(EMPTY),
+            started("c"),
+            started("d"),
+            started("e"),
+            started("f"),
+            started("g"),
+        ]);
+        let options = ConnectOptions::default();
+        let mut resolutions = 0;
+        let mut open = |workspace, model, token, expires| {
+            crate::service::connect_with(
+                workspace,
+                model,
+                Arc::new(AccessToken::new(token)),
+                &options,
+                |_, _, _, _| {
+                    resolutions += 1;
+                    let mut access = credential(token);
+                    access.expires = expires;
+                    Ok((fake.route.0.endpoint.clone(), access))
+                },
+            )
+            .unwrap()
+        };
+        let valid = Some(SystemTime::now() + Duration::from_secs(3600));
+        open("W", "M", "first", valid).close().unwrap();
+        open("W", "M", "first", valid).close().unwrap();
+        open("W", "M", "second", valid);
+        open("Other", "M", "second", valid);
+        open("Other", "Different", "second", Some(SystemTime::UNIX_EPOCH));
+        open("Other", "Different", "second", None);
+        open("Other", "Different", "second", valid);
+        assert_eq!(resolutions, 6);
+        let requests: Vec<_> = fake.received.try_iter().collect();
+        assert!(requests[1].1.contains("SessionId=\"a\""));
+        assert!(requests[3].1.contains("SessionId=\"b\""));
+        assert!(requests[2].1.contains("<BeginSession"));
+        assert!(requests[4].0.contains("authorization: Scheme second"));
+        assert!(!format!("{options:?}").contains("second"));
+    }
+
+    fn open_on<'a>(
+        servers: impl IntoIterator<Item = &'a Fake> + 'a,
+    ) -> impl FnMut(&ConnectOptions) -> Result<Connection> + 'a {
+        let mut endpoints = servers.into_iter();
+        move |options| {
+            crate::service::connect_with(
+                "W",
+                "Model",
+                Arc::new(AccessToken::new("user")),
+                options,
+                |_, _, _, _| {
+                    let mut access = credential("token");
+                    access.expires = Some(SystemTime::now() + Duration::from_secs(3600));
+                    Ok((endpoints.next().unwrap().route.0.endpoint.clone(), access))
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn view_as_neither_uses_nor_replaces_a_cached_route() {
+        let regular = Fake::new(vec![xml(EMPTY), xml(EMPTY)]);
+        let restricted = Fake::new(vec![xml(EMPTY), user("u"), roles("Readers")]);
+        let options = ConnectOptions::default();
+        let mut open = open_on([&regular, &restricted]);
+        open(&options).unwrap();
+        open(&options.clone().roles(["Readers"])).unwrap();
+        open(&options.clone()).unwrap();
+        assert!(
+            restricted
+                .received
+                .recv()
+                .unwrap()
+                .1
+                .contains("<Roles>Readers</Roles>")
+        );
+        assert!(
+            regular
+                .received
+                .try_iter()
+                .all(|(_, body)| !body.contains("<Roles>"))
+        );
+    }
+
+    #[test]
+    fn a_moved_model_discards_the_cached_route_before_beginning_again() {
+        let moved = xml(&format!(
+            "<return><root><Exception/><Messages><Error ErrorCode=\"{}\" \
+             Description=\"Moved\"/></Messages></root></return>",
+            0xc11c_001f_u32
+        ));
+        for refusal in [
+            Reply(403, JSON, vec![]),
+            Reply(404, JSON, vec![]),
+            Reply(410, JSON, vec![]),
+            moved,
+        ] {
+            let old = Fake::new(vec![xml(EMPTY), refusal]);
+            let new = Fake::new(vec![xml(EMPTY), xml(ONE), xml(EMPTY)]);
+            let mut open = open_on([&old, &new]);
+            open(&old.options).unwrap();
+            open(&old.options).unwrap().query("q").unwrap();
+            open(&old.options).unwrap();
+            assert_eq!(old.retries().len(), 1);
+            assert_eq!(old.received.try_iter().count(), 2);
+            assert_eq!(new.received.try_iter().count(), 3);
+        }
+    }
+
+    #[test]
+    fn a_throttled_reopen_does_not_try_again_on_a_new_route() {
+        let fake = Fake::new(vec![xml(EMPTY), Reply(429, JSON, vec![])]);
+        let options = ConnectOptions::default().retry_time(Duration::ZERO);
+        let mut open = open_on([&fake]);
+        open(&options).unwrap();
+        assert!(matches!(
+            open(&options),
+            Err(Error::Http { status: 429, .. })
+        ));
+    }
+
+    #[test]
+    fn routing_hints_follow_only_the_transport_that_received_them() {
+        let hinted = |hint| Reply(200, hint, envelope(ONE));
+        let fake = Fake::new(vec![
+            Reply(
+                200,
+                "Content-Type: text/xml\r\nX-MS-Routing-Hint: first",
+                envelope(EMPTY),
+            ),
+            hinted("Content-Type: text/xml\r\nx-ms-routing-hint: next"),
+            xml(EMPTY),
+            xml(ONE),
+            xml(EMPTY),
+        ]);
+        let mut connection = fake.connect().unwrap();
+        connection.query("q").unwrap();
+        connection.canceller().cancel().unwrap();
+        connection.discover(&DiscoverRequest::new("r")).unwrap();
+        connection.close().unwrap();
+
+        let hints: Vec<_> = fake
+            .received
+            .try_iter()
+            .map(|(head, _)| {
+                head.lines()
+                    .find_map(|s| s.strip_prefix("x-ms-routing-hint: ").map(str::to_owned))
+            })
+            .collect();
+        assert_eq!(
+            hints,
+            [None, Some("first".into()), None, Some("next".into()), None]
+        );
     }
 
     #[test]
