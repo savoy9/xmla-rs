@@ -1,6 +1,6 @@
 //! Session identity as reported by XMLA, without running a query against the model.
 
-use crate::{Connection, DiscoverRequest, Error, Result, Rowset, Value};
+use crate::{Connection, DiscoverRequest, Error, Result, Rowset};
 use std::fmt;
 
 #[derive(Clone, Default)]
@@ -48,8 +48,8 @@ impl ViewAs {
         let properties = connection.discover(
             &DiscoverRequest::new("DISCOVER_PROPERTIES").restrict("PropertyName", "UserName"),
         )?;
-        let user = text(&properties, "Value").filter(|s| !s.is_empty());
-        if text(&properties, "PropertyName") != Some("UserName")
+        let user = properties.single_text("Value").filter(|s| !s.is_empty());
+        if properties.single_text("PropertyName") != Some("UserName")
             || user.is_none()
             || (self.user.is_some() && self.user.as_deref() != user)
         {
@@ -65,11 +65,13 @@ impl ViewAs {
             let catalogs = connection.discover(&request)?;
             // Desktop ActAs and dynamic roles on the service append the user.
             // Only remove a suffix confirmed independently by the session.
-            let actual = text(&catalogs, "ROLES").map(|list| match list.rsplit_once(',') {
-                Some((names, suffix)) if Some(suffix) == user => names,
-                _ => list,
-            });
-            if text(&catalogs, "CATALOG_NAME") != Some(catalog)
+            let actual = catalogs
+                .single_text("ROLES")
+                .map(|list| match list.rsplit_once(',') {
+                    Some((names, suffix)) if Some(suffix) == user => names,
+                    _ => list,
+                });
+            if catalogs.single_text("CATALOG_NAME") != Some(catalog)
                 || !actual.is_some_and(|list| same_roles(roles, list))
             {
                 return Err(Error::SignIn(
@@ -83,7 +85,7 @@ impl ViewAs {
 
 pub(crate) fn desktop_catalog(rowsets: &[Rowset]) -> Result<String> {
     if let [catalogs] = rowsets
-        && let Some(name) = text(catalogs, "CATALOG_NAME")
+        && let Some(name) = catalogs.single_text("CATALOG_NAME")
         && !name.is_empty()
     {
         return Ok(name.to_owned());
@@ -97,14 +99,4 @@ fn same_roles(roles: &[String], list: &str) -> bool {
     expected.sort_unstable();
     actual.sort_unstable();
     actual == expected
-}
-
-fn text<'a>(result: &'a Rowset, column: &str) -> Option<&'a str> {
-    let [row] = result.rows.as_slice() else {
-        return None;
-    };
-    match row.get(result.column_index(column)?)? {
-        Value::Text(s) => Some(s),
-        _ => None,
-    }
 }

@@ -164,7 +164,7 @@ fn trace_round_trip(target: Target) -> xmla_rs::Result<()> {
             Connection::service(&workspace, &model, az_token, &options)?
         }
     };
-    let mut trace = c.start_trace(&[
+    let classes = [
         QueryBegin,
         QueryEnd,
         VertiPaqSeQueryBegin,
@@ -176,8 +176,13 @@ fn trace_round_trip(target: Target) -> xmla_rs::Result<()> {
         AggregateTableRewriteQuery,
         ExecutionMetrics,
         DaxQueryPlan,
-    ])?;
-    let id = trace.id().to_owned();
+    ];
+    let mut id = String::new();
+    let mut trace = c.start_trace_with_id(&classes, |generated| {
+        id = generated.to_owned();
+        Ok(())
+    })?;
+    assert_eq!(id, trace.id());
     assert!(
         c.traces()?
             .iter()

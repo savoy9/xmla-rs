@@ -26,6 +26,16 @@ impl Rowset {
     pub fn column_index(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.name == name)
     }
+
+    pub(crate) fn single_text(&self, column: &str) -> Option<&str> {
+        let [row] = self.rows.as_slice() else {
+            return None;
+        };
+        match row.get(self.column_index(column)?)? {
+            Value::Text(s) => Some(s),
+            _ => None,
+        }
+    }
 }
 
 /// Everything a successful query returned.

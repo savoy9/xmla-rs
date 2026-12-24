@@ -4,7 +4,7 @@ use crate::{
     ConnectOptions, Error, QueryResult, Result, ResultStream, Rowset, TokenSource,
     retry::{Repeat, Retrier},
     service,
-    soap::{Context, Request, Session},
+    soap::{Context, ENGINE, Request, Session, escape},
     tmschema::MetadataRow,
     trace::{self, ActivityId, EventClass, Trace, TraceInfo},
     transport::{Route, Transport, exchange, stream},
@@ -239,10 +239,77 @@ impl Connection {
         T::from_rowset(self.discover(&DiscoverRequest::new(T::ROWSET))?)
     }
 
+    /// Clears the engine cache for this database, for **everyone** using the model.
+    /// Requires more permission than querying. Does not unload columns already in memory.
+    ///
+    /// Fails without sending ClearCache unless the engine identifies exactly one matching
+    /// database. Uses the current session, including any effective user or roles, and
+    /// returns an engine refusal as [`Error::Server`] without trying another identity.
+    pub fn clear_cache(&mut self) -> Result<()> {
+        let mut request = DiscoverRequest::new("DBSCHEMA_CATALOGS");
+        if let Some(name) = &self.context.catalog {
+            request = request.restrict("CATALOG_NAME", name);
+        }
+        let catalogs = self.discover(&request)?;
+        // Desktop has no explicit Catalog. Only a single database is unambiguous there.
+        let (Some(name), Some(id)) = (
+            catalogs.single_text("CATALOG_NAME"),
+            catalogs.single_text("DATABASE_ID"),
+        ) else {
+            return Err(Error::Protocol(
+                "expected one catalog and database ID for ClearCache".into(),
+            ));
+        };
+        if id.trim().is_empty()
+            || name.trim().is_empty()
+            || self
+                .context
+                .catalog
+                .as_deref()
+                .is_some_and(|expected| expected != name)
+        {
+            return Err(Error::Protocol("unexpected catalog for ClearCache".into()));
+        }
+        let command = format!(
+            "<ClearCache xmlns=\"{ENGINE}\"><Object><DatabaseID>{}</DatabaseID></Object></ClearCache>",
+            escape(id)
+        );
+        let request = self
+            .context
+            .execute(Session::Use(&self.canceller.session), &command);
+        match self.run(request, Repeat::IfNotRun) {
+            Err(Error::Server(mut e)) if self.context.options.view_as.enabled() => {
+                // The stream redacts the engine text, which can include either identity.
+                for message in &mut e.messages {
+                    if message.severity == crate::Severity::Error {
+                        message.text = "ClearCache failed under the effective user or roles; engine text withheld".into();
+                    }
+                }
+                Err(Error::Server(e))
+            }
+            result => result.map(|_| ()),
+        }
+    }
+
     /// Starts a short-lived engine trace of this session on a separate transport.
     /// For ExecutionMetrics, set a unique [`ConnectOptions::application_name`]
     /// when connecting. See [`trace`] for the filter and lifetime.
     pub fn start_trace(&mut self, classes: &[EventClass]) -> Result<Trace> {
+        self.start_trace_with_id(classes, |_| Ok(()))
+    }
+
+    /// Like [`start_trace`](Self::start_trace), but calls `before_create` with the
+    /// generated trace ID before sending Create. Save the ID durably here. Returning
+    /// an error prevents creation.
+    ///
+    /// After a crash, check [`traces`](Self::traces) on the same target. If Create
+    /// never ran, there is nothing to delete. Only use [`delete_trace`](Self::delete_trace)
+    /// for a matching, abandoned driver trace.
+    pub fn start_trace_with_id(
+        &mut self,
+        classes: &[EventClass],
+        before_create: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<Trace> {
         self.check_trace_access()?;
         let catalog = self.discover(&DiscoverRequest::new("DISCOVER_TRACE_EVENT_CATEGORIES"))?;
         Trace::start(
@@ -251,6 +318,7 @@ impl Connection {
             &self.canceller.session,
             classes,
             catalog,
+            before_create,
         )
     }
 

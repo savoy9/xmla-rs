@@ -64,6 +64,14 @@ impl Transport for Replay {
 }
 
 fn replay(body: &str, classes: &[EventClass]) -> (Result<Trace>, Recording) {
+    replay_with_id(body, classes, |_, _| Ok(()))
+}
+
+fn replay_with_id(
+    body: &str,
+    classes: &[EventClass],
+    before_create: impl FnOnce(&str, &Recording) -> Result<()>,
+) -> (Result<Trace>, Recording) {
     let recording = Recording {
         subscription: body.into(),
         commands: Arc::default(),
@@ -93,9 +101,38 @@ fn replay(body: &str, classes: &[EventClass]) -> (Result<Trace>, Recording) {
             "s<1",
             classes,
             catalog,
+            |id| before_create(id, &recording),
         ),
         recording,
     )
+}
+
+#[test]
+fn the_saved_id_identifies_the_trace_even_if_startup_fails() {
+    let mut saved = String::new();
+    let (trace, recording) = replay_with_id("<Envelope/>", &[QueryBegin], |id, recording| {
+        assert!(recording.commands.lock().unwrap().is_empty());
+        saved = id.to_owned();
+        Ok(())
+    });
+    assert!(trace.is_err());
+    let commands = recording.commands.lock().unwrap();
+    assert!(commands[0].contains(&format!("<ID>{saved}</ID><Name>{saved}</Name>")));
+    assert!(
+        commands
+            .last()
+            .unwrap()
+            .contains(&format!("<TraceID>{saved}</TraceID>"))
+    );
+}
+
+#[test]
+fn failing_to_save_the_id_sends_neither_create_nor_delete() {
+    let (trace, recording) = replay_with_id("", &[QueryBegin], |_, _| {
+        Err(std::io::Error::other("save failed").into())
+    });
+    assert!(matches!(trace, Err(Error::Io(_))));
+    assert!(recording.commands.lock().unwrap().is_empty());
 }
 
 #[test]

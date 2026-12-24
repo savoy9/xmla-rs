@@ -124,6 +124,15 @@ let functions = match connection.metadata::<Function>() {
 The [`tmschema`](src/tmschema.rs) module lists what it covers. Use `discover` for the
 rest.
 
+### Clearing the cache
+
+`connection.clear_cache()?` sends [ClearCache](https://learn.microsoft.com/en-us/analysis-services/xmla/xml-elements-commands/clearcache-element-xmla)
+for the connected database only. It affects **everyone using that model**,
+requires more permission than querying, and doesn't unload columns already
+in memory. The driver refuses to clear if it can't identify the database.
+Under View As, an engine refusal keeps its error code but not potentially
+identifying message text. The driver never retries as a different user.
+
 ### Engine traces
 
 Use one query session per trace. For `ExecutionMetrics`, give it a unique
@@ -169,9 +178,14 @@ with the reported work before computing timings. A missing value isn't zero.
 `stop` deletes the trace and reports errors. It does not stop the query;
 use the connection's `canceller` for that. Dropping the trace attempts the
 same cleanup, including on an early return. A killed process or failed delete
-can leave a trace behind. The five-minute stop time isn't deletion. Save
-`trace.id()` to identify your own trace. On reconnect, `connection.traces()`
-lists visible objects. Only call `connection.delete_trace(id)` for a known
+can leave a trace behind. The five-minute stop time isn't deletion.
+
+To recover even from a crash during startup, use
+`connection.start_trace_with_id(&classes, |id| save_id(id))`. The callback
+gets the same ID as `trace.id()` and must save it before returning `Ok(())`.
+An error stops startup before Create. On reconnect, `connection.traces()`
+lists visible objects. If Create never ran, discard the saved ID; there's
+nothing to delete. Only call `connection.delete_trace(id)` for a known
 abandoned trace. It checks that the ID and name both match `xmla-rs-<uuid>`;
 another process may still be using a trace with that prefix.
 
