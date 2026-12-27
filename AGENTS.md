@@ -1,5 +1,10 @@
 # Working on xmla-rs
 
+## Local builds
+
+For local builds, checks and tests, use `git mbx` if
+`git config --local --get alias.mbx` finds the alias. Otherwise use plain `cargo`.
+
 ## Landing work
 
 While the project is alpha, pull requests merge without human review:
