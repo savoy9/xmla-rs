@@ -1,5 +1,8 @@
 //! Short-lived traces for a single query session.
 //!
+//! Tracing creates a server object and can slow the engine. It isn't available
+//! under View As. Discard the measurement if any step fails.
+//!
 //! ```no_run
 //! use xmla_rs::{Connection, trace::{ActivityId, EventClass::*}};
 //! use std::time::Duration;
@@ -17,11 +20,14 @@
 //! The trace filters by session. When subscribing to ExecutionMetrics it also
 //! accepts the application name, because those events have no SessionID.
 //! Give this connection a unique application name to avoid capturing other sessions.
-//! Do not log events, even for failed queries.
+//! Do not log events, even for failed queries. Raw fields can contain DAX,
+//! model data and identities.
 //!
 //! A trace requests a five-minute server stop time. This does **not** delete it.
 //! Always stop explicitly to see deletion errors. Drop also attempts deletion,
-//! but cannot help after a process kill. Use [`Connection::traces`](crate::Connection::traces)
+//! but cannot help after a process kill. Save the ID before creation with
+//! [`Connection::start_trace_with_id`](crate::Connection::start_trace_with_id).
+//! Use [`Connection::traces`](crate::Connection::traces)
 //! and [`Connection::delete_trace`](crate::Connection::delete_trace) for abandoned traces.
 
 mod event;

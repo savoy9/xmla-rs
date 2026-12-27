@@ -30,10 +30,13 @@ impl fmt::Debug for AccessToken {
     }
 }
 
-/// Supplies access tokens for as long as a connection lives.
+/// Supplies Microsoft Entra access tokens for [`Connection::service`](crate::Connection::service).
 ///
-/// Implemented for closures that return a `Result<AccessToken, E>`, and for a single
-/// [`AccessToken`], with which the connection stops working when that token expires.
+/// Pass a function or closure returning `Result<AccessToken, E>` for the resource
+/// `https://analysis.windows.net/powerbi/api`. The function must be `Send + Sync`
+/// and own any captured state for the lifetime of the connection. Its errors become
+/// [`Error::Token`](crate::Error::Token), so keep tokens out of error messages.
+/// A single [`AccessToken`] also works, but cannot renew itself.
 pub trait TokenSource: Send + Sync {
     /// Returns a token that is valid now. It may return the same one as before.
     ///

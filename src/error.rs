@@ -6,7 +6,9 @@ use std::{fmt, io, time::Duration};
 /// Shorthand for a result with this crate's [`enum@Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Why a call failed. No variant contains a token or a reply body.
+/// Why a call failed. Treat errors as private: they can name workspaces, contain
+/// engine messages or carry completed results. Token source errors pass through
+/// unchanged.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
@@ -105,6 +107,10 @@ impl From<Error> for io::Error {
 }
 
 /// A failure reported by the engine.
+///
+/// Start with [`Self::primary`] for the error code and location. Check
+/// [`Self::is_session_lost`] before reusing a connection. A throttled request
+/// may already have run; see [`ConnectOptions::repeat_queries`](crate::ConnectOptions::repeat_queries).
 #[derive(Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ServerError {

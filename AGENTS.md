@@ -7,18 +7,17 @@ While the project is alpha, pull requests merge without human review:
 1. Check every commit on the branch for tenant data (see [Data](#data)). A squash
    merge does not remove it from the pushed branch.
 2. Push the branch and open a ready pull request.
-3. Wait for CI and read the result. GitHub does not enforce it on this repo, so
-   nothing else stops a broken merge.
-4. Squash-merge once CI passes.
+3. Wait for the required format, Windows and Linux checks and read the results.
+4. Squash-merge once CI passes and verify the merge.
 
 ## Boundary
 
 The driver returns rows, rowsets and events. Code that needs to know what a DAX
-expression, measure or model means belongs in the caller (`daxwright`).
+expression, measure or model means belongs in the caller.
 
 ## Data
 
-This repo may become public, history included.
+This repo is public, history included.
 
 - **Fixtures are synthetic.** Write protocol samples by hand. Anything recorded
   from a real tenant stays out: rows, tokens, tenant or workspace IDs, server
@@ -76,24 +75,9 @@ Each block states why it is sound.
 
 ## Live tests
 
-`tests/live.rs` compares the driver with ADOMD.NET, cancels a query, streams a
-large result, checks the metadata readers, and reads every rowset the engine offers.
-Run it after changing a transport, the reply parser, a metadata reader or endpoint
-resolution. It needs the .NET 9 SDK, and `az login` for the
-service. The tests only read, no query touches the model's data, and every Discover
-stops at a row limit. Keep it that way: the target can be a shared capacity.
-
-```powershell
-$env:XMLA_RS_TEST_DESKTOP_PORT = "12345"   # cargo run --example xmla -- desktops
-cargo test --test live -- --ignored desktop --test-threads=1 --nocapture
-
-$env:XMLA_RS_TEST_WORKSPACE = "powerbi://api.powerbi.com/v1.0/myorg/My workspace"
-$env:XMLA_RS_TEST_MODEL = "My model"
-cargo test --test live -- --ignored service --test-threads=1 --nocapture
-
-# Runs until after the current `az` token expires, which can take 90 minutes.
-cargo test --test live -- --ignored outlives --nocapture
-```
-
-The Desktop comparison needs a report with at least one table. The output can name
-objects in the target, so keep it out of issues and pull requests.
+After changing a transport, the reply parser, a metadata reader or endpoint
+resolution, run the relevant [live tests](CONTRIBUTING.md#live-tests).
+Follow that guide for target setup, test filters and fixture definitions.
+Keep queries independent of model data and Discover reads bounded. Trace
+tests create server objects and need explicit approval. View As tests need
+the dedicated synthetic Desktop fixture. Keep all live output private.

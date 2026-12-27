@@ -13,6 +13,9 @@ pub struct Column {
 }
 
 /// A table of typed values. Every row has one value per column, in column order.
+///
+/// Use [`Self::column_index`] with the exact name in [`Column::name`]. A missing
+/// value is [`Value::Blank`], not an empty string. `Debug` includes the data.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rowset {
     /// The columns, present even when there are no rows.
@@ -38,7 +41,10 @@ impl Rowset {
     }
 }
 
-/// Everything a successful query returned.
+/// The buffered result of [`Connection::query`](crate::Connection::query).
+///
+/// If a later statement fails, look for earlier rowsets in
+/// [`ServerError::completed`](crate::ServerError::completed) instead.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct QueryResult {
