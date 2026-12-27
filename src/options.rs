@@ -156,6 +156,7 @@ impl ConnectOptions {
 
     /// How long to wait on the network before giving up.
     pub(crate) fn network_timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout_seconds().saturating_add(60))
+        let grace = Duration::from_secs(60);
+        Duration::from_secs(self.timeout_seconds()).saturating_add(grace)
     }
 }
