@@ -1,9 +1,18 @@
 # xmla-rs
 
-Run DAX queries, read model metadata and trace queries from Rust. This
-blocking driver speaks XMLA directly to the Power BI service or to a local
-Power BI Desktop on Windows. It returns typed rows and can stream large
-results. You don't need .NET or a Microsoft client library.
+Use xmla-rs to query Power BI from Rust without adding .NET or a Microsoft
+client library to your app. The same code runs DAX queries against a local
+model in Power BI Desktop on Windows or a published model in the Power BI
+service. You can stream typed rows from multiple result tables, list tables
+and measures, and trace how the engine runs a query.
+
+- If you only need one small table from the service, the
+  [Execute Queries REST API](https://learn.microsoft.com/en-us/rest/api/power-bi/datasets/execute-queries)
+  returns DAX results as JSON.
+- For .NET apps, use Microsoft's [ADOMD.NET](https://learn.microsoft.com/en-us/analysis-services/adomd/developing-with-adomd-net).
+  For Python in a Fabric notebook, use [SemPy](https://learn.microsoft.com/en-us/fabric/data-science/read-write-power-bi-python).
+- To check, test or profile DAX from the command line, try
+  [Daxwright](https://github.com/savoy9/daxwright).
 
 **Alpha.** The API can change in any release. Microsoft doesn't support this
 driver. Service connections rely on [undocumented discovery calls](docs/adr/0003-isolate-undocumented-endpoint-resolution.md)
@@ -55,9 +64,10 @@ instead of relying on start order.
 
 ## Power BI service
 
-You need a workspace on Premium, Fabric or Embedded capacity with
-[XMLA read access](https://learn.microsoft.com/en-us/fabric/enterprise/powerbi/service-premium-connect-tools)
-and permission to query the semantic model. Install the
+Your workspace must allow reads through its
+[XMLA endpoint](https://learn.microsoft.com/en-us/fabric/enterprise/powerbi/service-premium-connect-tools),
+the address apps use to connect to the Power BI engine. You also need
+permission to query the semantic model. Install the
 [Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
 and sign in to the workspace's tenant. In PowerShell, replace the two
 example values with the workspace connection from workspace settings
@@ -115,6 +125,10 @@ The Azure CLI is just an example: any `TokenSource` for the same resource works.
 `Value` per column. **Only send trusted statements**: the engine runs them
 with your permissions. Keep real rows, engine messages and trace fields private,
 even on errors.
+
+Calls are synchronous: the calling thread waits for the reply. Use one
+connection per query if you run queries in parallel. In async code, run
+driver calls on a separate thread.
 
 - [Stream results, read metadata and handle retries](docs/driver.md).
 - [View As](docs/driver.md#view-as): Desktop simulates a user name, not role membership.
