@@ -31,12 +31,23 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      BUILD_TOOL: ${{ matrix.os == 'windows-latest' && 'mbx' || 'cargo' }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo +stable clippy --locked --all-targets
-      - run: cargo +stable test --locked
-      - run: cargo +stable doc --locked --no-deps
+      - if: runner.os == 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      - if: runner.os == 'Windows'
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          version: '2.6.0'
+          toolchain: stable
+          save-on-pull-request: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+      - run: ${{ env.BUILD_TOOL }} +stable clippy --locked --all-targets
+      - run: ${{ env.BUILD_TOOL }} +stable test --locked
+      - run: ${{ env.BUILD_TOOL }} +stable doc --locked --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
