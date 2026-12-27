@@ -26,6 +26,15 @@ the binary reader, also run the longer offline mutation test:
 cargo test --release --lib sx_mutations -- --ignored
 ```
 
+Optional: to share builds across worktrees with
+[mbx](https://mr-boxington.jdx.dev/) on your `PATH`, run
+`git config --local alias.mbx '!mbx'` once per clone. Check the cache with
+`git mbx doctor`. Replace `cargo` with `git mbx` for `build`, `check`,
+`clippy` and `test`, keeping the same flags. Plain Cargo still works.
+On Windows, mbx can miss edits that preserve file size and modification
+time. If that happens, run `cargo test --locked --target-dir <new-directory>`
+with an empty directory to force a fresh build.
+
 ## Propose a change
 
 Open a pull request against `main`. Describe the problem, the change and how
