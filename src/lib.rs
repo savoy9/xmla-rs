@@ -1,8 +1,11 @@
-//! Run DAX, read metadata and trace queries on Power BI semantic models over XMLA.
+//! Query Power BI from Rust without a .NET runtime or Microsoft client library.
 //!
-//! This is a blocking, **alpha** driver. It needs no .NET runtime or Microsoft client
-//! library. Microsoft doesn't support it. Service discovery uses undocumented calls
-//! and has only been tested as a workspace admin. The API can change in any release.
+//! Use the same XMLA driver to run DAX, stream typed rows, read metadata and trace
+//! queries in the Power BI service or in Power BI Desktop on Windows.
+//!
+//! **Alpha.** The API can change in any release. Microsoft doesn't support this
+//! driver. Service connections rely on undocumented discovery calls that can change
+//! without notice. We've tested the service only as a workspace admin.
 //! Remote Analysis Services, MDX and model editing are out of scope.
 //!
 //! # Connect and query
@@ -25,6 +28,10 @@
 //!     connection.close()
 //! }
 //! ```
+//!
+//! Calls are synchronous: the calling thread waits for the reply. Use one
+//! connection per query if you run queries in parallel. In async code, run
+//! driver calls on a separate thread.
 //!
 //! # Choose a result format
 //!
