@@ -1,336 +1,130 @@
 # xmla-rs
 
-A Rust driver for Power BI semantic models. It speaks XMLA directly, with no
-.NET or Microsoft client library, and returns typed rows.
+Run DAX queries, read model metadata and trace queries from Rust. This
+blocking driver speaks XMLA directly to the Power BI service or to a local
+Power BI Desktop on Windows. It returns typed rows and can stream large
+results. You don't need .NET or a Microsoft client library.
 
-**Status:** alpha. The interface can change in any release.
+**Alpha.** The API can change in any release. Microsoft doesn't support this
+driver. Service connections rely on [undocumented discovery calls](docs/adr/0003-isolate-undocumented-endpoint-resolution.md)
+that can change without notice. We've tested the service only as a workspace
+admin. Remote Analysis Services, MDX and model editing are out of scope.
 
-| Target | Support |
-|---|---|
-| Power BI service, on Premium, Fabric or Embedded capacity | Yes |
-| Local Power BI Desktop, on Windows | Yes |
-| Remote Analysis Services, MDX, model changes | Out of scope |
+## Install
 
-What works on both targets:
+Use current stable Rust and Cargo. The crate isn't on crates.io. Start a
+binary project and pin the Git tag:
 
-- DAX queries with typed values and several results per request
-- Errors with a code, a line and a column
-- Cancelling a running query from another thread
-- Any Discover request, returned as typed rows
-- Tables, columns, measures and other model metadata as Rust structs
-- Text and binary XML replies, with or without compression
-- Results of any size, read row by row as they arrive
-- Connections that outlive their first access token
-- Retries when the service is throttling or a connection drops
-- Live engine traces filtered to your queries
-
-The driver returns rows, rowsets and events. It does not interpret DAX or
-models; that belongs to the caller.
-
-## Use
-
-```rust
-use xmla_rs::{AccessToken, ConnectOptions, Connection, DiscoverRequest, Error};
-
-let mut connection = Connection::service(
-    "powerbi://api.powerbi.com/v1.0/myorg/My workspace",
-    "My model",
-    || get_token().map(AccessToken::new),
-    &ConnectOptions::default(),
-)?;
-
-match connection.query("EVALUATE ROW(\"answer\", 42)") {
-    Ok(result) => println!("{:?}", result.rowsets[0].rows),
-    Err(Error::Server(e)) => println!("{e} at {:?}", e.primary().and_then(|m| m.location)),
-    Err(e) => return Err(e),
-}
-
-let keywords = connection.discover(&DiscoverRequest::new("DISCOVER_KEYWORDS"))?;
-connection.close()?;
+```sh
+cargo new xmla-quickstart
+cd xmla-quickstart
+cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.5.1
 ```
 
-You supply a function that returns an Entra token for the resource
-`https://analysis.windows.net/powerbi/api`. The driver calls it again before the
-last token expires. For Desktop,
-`find_desktop_instances()` returns the ports of running copies and
-`Connection::desktop(port, &options)` signs in as the current Windows user.
+Choose **one** example and replace `src/main.rs` with it. Both ask the
+engine for a constant, without reading any model data. `cargo run` should
+print `[Integer(42)]`.
 
-For many small service queries, keep the connection open. The driver sends the
-service's routing hint back on the next request on that transport. If you need
-a new session, reuse the same `ConnectOptions` or a clone. Each open asks your
-token source again. For up to one minute, an exact match on token, workspace,
-model and timeout can skip the lookups and reuse the HTTPS pool and capacity
-token, never the session. View As always starts from a fresh lookup.
+## Power BI Desktop (Windows)
 
-The options keep one resolution, including both tokens, in memory until it is
-replaced or the last holder is dropped. A missing expiry or less than two minutes
-remaining prevents reuse. Use fresh options to force discovery after a move.
-
-[`examples/xmla.rs`](examples/xmla.rs) does all of this from the command line:
-
-```powershell
-cargo run --example xmla -- desktops
-cargo run --example xmla -- desktop 12345 query "EVALUATE {1}"
-```
-
-### View As
-
-Use separate sessions for metadata and restricted queries. Cloning the options
-does not change an open session.
+Open a report with **at least one local table** and leave it open. A blank
+report can have a listening engine but no database to query. The port changes
+each time you open a report. This example connects to the **most recently
+started local engine** as the current Windows user, so open your report last.
 
 ```rust
-let options = ConnectOptions::default();
-let mut metadata = Connection::desktop(port, &options)?;
-let mut restricted = Connection::desktop(
-    port,
-    &options.clone().roles(["Mine"]).effective_user("viewer@example.invalid"),
-)?;
-```
+use xmla_rs::{ConnectOptions, Connection, find_desktop_instances};
 
-For roles alone, use e.g. `options.roles(["Odd", "Two"])`. Pass individual
-names with the model's spelling and case. An empty list, an empty name or a
-comma in a name is an error. Before returning the connection the driver checks
-the requested user against `DISCOVER_PROPERTIES` and the requested roles against
-`DBSCHEMA_CATALOGS`. An unknown role can be silently dropped by the engine when
-another role is valid. The driver rejects the whole connection in that case.
-There is no fallback to an unrestricted query.
-
-**Desktop** accepts made-up users. Its undocumented `ActAs` command changes
-`USERPRINCIPALNAME()` but does not apply the user's own memberships. Without
-explicit roles it exposed every row in our test, so the driver requires at least
-one role with a user. A read role was denied every `TMSCHEMA` rowset we tried.
-
-**Service.** As a workspace admin we could restrict a session to one model
-role or several, including a dynamic role. The read role could not list tables,
-columns, measures or roles through `TMSCHEMA`. The service needs
-`EffectiveUserName` on every request, not just at sign-in. Microsoft
-[requires a workspace admin for this setting](https://learn.microsoft.com/en-us/analysis-services/instances/connection-string-properties-analysis-services).
-
-With `effective_user` alone, the signed-in admin's own UPN retained full
-access. The service rejected a made-up UPN (`0xC114004C`) and rejected the
-admin's UPN combined with a role with no members (`0xC1180096`), just as it
-rejected an unknown role alone. We have not tested a different real user,
-a successful user-plus-role combination on the service, or a non-admin caller.
-
-During impersonation, errors and warnings retain engine codes and locations
-but omit engine text, which can include user names. Treat result rows (including
-completed results on an error) as private. The driver does not redact data.
-
-### Model metadata
-
-`metadata` reads a `TMSCHEMA` rowset into structs. Kinds, states and references to
-other objects stay as the engine's numbers.
-
-```rust
-use xmla_rs::tmschema::{Function, Table};
-
-let tables = connection.metadata::<Table>()?;
-let functions = match connection.metadata::<Function>() {
-    // The model's compatibility level is too low to have functions.
-    Err(Error::Server(e)) if e.is_unavailable() => Vec::new(),
-    result => result?,
-};
-```
-
-The [`tmschema`](src/tmschema.rs) module lists what it covers. Use `discover` for the
-rest.
-
-### Clearing the cache
-
-`connection.clear_cache()?` sends [ClearCache](https://learn.microsoft.com/en-us/analysis-services/xmla/xml-elements-commands/clearcache-element-xmla)
-for the connected database only. It affects **everyone using that model**,
-requires more permission than querying, and doesn't unload columns already
-in memory. The driver refuses to clear if it can't identify the database.
-Under View As, an engine refusal keeps its error code but not potentially
-identifying message text. The driver never retries as a different user.
-
-### Engine traces
-
-Use one query session per trace. For `ExecutionMetrics`, give it a unique
-application name: the service supplies no session ID on those events. The
-trace accepts the session **or** that name. Reusing the name can capture
-someone else's queries. Tracing isn't available under View As.
-
-```rust
-use std::time::Duration;
-use xmla_rs::trace::{ActivityId, EventClass::*};
-
-let options = ConnectOptions::default().application_name(ActivityId::new_v4().to_string());
-let mut connection = Connection::service(workspace, model, tokens, &options)?;
-let mut trace = connection.start_trace(&[
-    QueryBegin, QueryEnd, VertiPaqSeQueryBegin, VertiPaqSeQueryEnd,
-    VertiPaqSeQueryCacheMatch, DirectQueryBegin, DirectQueryEnd,
-    AggregateTableRewriteQuery, ExecutionMetrics, DaxQueryPlan,
-])?;
-let activity = ActivityId::new_v4();
-let rows = connection.query_with_activity("EVALUATE {1}", activity)?;
-let events = trace.query_events(activity, Duration::from_secs(30))?;
-trace.stop()?;
-```
-
-The subscription reads on another connection while the query runs. The
-result can arrive seconds before the last events. Use a new activity ID
-for each query. `query_events` matches that ID on QueryBegin and uses the
-engine's RequestID for storage events, which have their own ActivityIDs.
-It waits for QueryEnd and, if selected, ExecutionMetrics. For other selections
-or to process events as they arrive, use `trace.recv_timeout` instead and
-check the boundaries yourself. `TraceEvent::fields` returns every raw column.
-**Never log the fields.** They can include DAX, model data and identities.
-
-Discard a measurement on any error. The driver requests a
-[non-dropping trace](https://learn.microsoft.com/en-us/openspecs/sql_server_protocols/ms-ssas/20515850-a7c8-4fea-9649-b9a787243741)
-(`Audit`), which can slow the engine. Keep traces short. A full client buffer,
-warning, unexpected class or early end fails the subscription. `query_events`
-also rejects mixed requests and unmatched storage begin/end events if both
-classes were selected. There's no sequence number to prove an optional event
-or a whole pair was emitted. Check any required fields and compare the events
-with the reported work before computing timings. A missing value isn't zero.
-
-`stop` deletes the trace and reports errors. It does not stop the query;
-use the connection's `canceller` for that. Dropping the trace attempts the
-same cleanup, including on an early return. A killed process or failed delete
-can leave a trace behind. The five-minute stop time isn't deletion.
-
-To recover even from a crash during startup, use
-`connection.start_trace_with_id(&classes, |id| save_id(id))`. The callback
-gets the same ID as `trace.id()` and must save it before returning `Ok(())`.
-An error stops startup before Create. On reconnect, `connection.traces()`
-lists visible objects. If Create never ran, discard the saved ID; there's
-nothing to delete. Only call `connection.delete_trace(id)` for a known
-abandoned trace. It checks that the ID and name both match `xmla-rs-<uuid>`;
-another process may still be using a trace with that prefix.
-
-Both Desktop and the service returned query boundaries, DAX plans and
-metrics. On a Direct Lake model the service also returned VertiPaq begin,
-end and cache match events. It offered no separate Direct Lake class.
-DirectQuery and aggregate rewrite subscriptions were accepted but we didn't
-exercise those paths. The minimum service permission is unknown.
-
-### Large results
-
-`query` and `discover` return the whole result. `query_stream` and `discover_stream`
-hand over each row as it arrives, and keep only that one in memory:
-
-```rust
-use xmla_rs::ResultEvent;
-
-for event in connection.query_stream("EVALUATE Sales")? {
-    if let ResultEvent::Row(row) = event? {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let instances = find_desktop_instances()?;
+    let desktop = instances.first().ok_or("Open a local model in Power BI Desktop")?;
+    let mut connection = Connection::desktop(desktop.port, &ConnectOptions::default())?;
+    let result = connection.query("EVALUATE {42}")?;
+    for row in &result.rowsets[0].rows {
         println!("{row:?}");
     }
+    connection.close()?;
+    Ok(())
 }
 ```
 
-An error can still arrive after good rows, so treat a rowset as complete only once
-its `RowsetEnd` arrives. You can stop reading at any time and use the connection
-again.
+Run `cargo run` from `xmla-quickstart`. A live connection to a remote
+model may have no local engine. In that case, use the service example.
+Before querying real data, select the intended `DesktopInstance` by port
+instead of relying on start order.
 
-### Binary XML
+## Power BI service
 
-For large reads, request compressed binary XML when opening a connection:
+You need a workspace on Premium, Fabric or Embedded capacity with
+[XMLA read access](https://learn.microsoft.com/en-us/fabric/enterprise/powerbi/service-premium-connect-tools)
+and permission to query the semantic model. Install the
+[Azure CLI](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
+and sign in to the workspace's tenant. In PowerShell, replace the two
+example values with the workspace connection from workspace settings
+(not a browser URL) and the semantic model's name (not the report name):
+
+```powershell
+az login
+$env:XMLA_WORKSPACE = "powerbi://api.powerbi.com/v1.0/myorg/Example workspace"
+$env:XMLA_MODEL = "Example model"
+```
+
+The driver calls `token` at connection time and again when it needs a fresh
+Entra token. The function reads the CLI's output directly into memory.
 
 ```rust
-use xmla_rs::{ConnectOptions, Encoding};
+use std::{env, error::Error, process::Command};
+use xmla_rs::{AccessToken, ConnectOptions, Connection};
 
-let options = ConnectOptions::default().encoding(Encoding::SxXpress);
+fn token() -> Result<AccessToken, Box<dyn Error + Send + Sync>> {
+    let az = if cfg!(windows) { "az.cmd" } else { "az" };
+    let output = Command::new(az)
+        .args(["account", "get-access-token"])
+        .args(["--resource", "https://analysis.windows.net/powerbi/api"])
+        .args(["--query", "accessToken", "--output", "tsv"])
+        .output()?;
+    if !output.status.success() {
+        return Err("Could not get a Power BI token; check az login".into());
+    }
+    Ok(AccessToken::new(std::str::from_utf8(&output.stdout)?.trim()))
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let mut connection = Connection::service(
+        &env::var("XMLA_WORKSPACE")?,
+        &env::var("XMLA_MODEL")?,
+        token,
+        &ConnectOptions::default(),
+    )?;
+    let result = connection.query("EVALUATE {42}")?;
+    for row in &result.rowsets[0].rows {
+        println!("{row:?}");
+    }
+    connection.close()?;
+    Ok(())
+}
 ```
 
-The default is still compressed text XML (`Encoding::Xpress`). On Desktop,
-compressed binary cut total time by 27–39% in paired reads of 100,000 rows
-with three columns. It didn't consistently improve time to the first row.
-Uncompressed binary (`Encoding::Sx`) was slower than compressed text for text
-columns. We verified compressed binary on small service queries, not service
-throughput.
+Run `cargo run` in the same shell. If the workspace isn't found, check
+the active tenant and the `powerbi://api.powerbi.com/v1.0/myorg/` prefix.
+The Azure CLI is just an example: any `TokenSource` for the same resource works.
 
-The driver reads the format the engine actually sends. A supported downgrade
-doesn't replay the request. Unknown formats, unsupported binary tokens and
-incompatible values are errors, not a reason to retry as text.
+## Beyond the first row
 
-The schema determines cell types. In a variant column, each cell has its own
-type. Currency stays exact, dates use the same microsecond representation as
-text XML, and a blank is not an empty string. Doubles keep the sign sent by
-the engine: binary XML can carry `-0.0` where text XML sends `0`. Embedded
-Discover XML can differ in namespace declarations and scalar formatting.
+`query` returns one rowset per `EVALUATE`, in order. Each row contains one
+`Value` per column. **Only send trusted statements**: the engine runs them
+with your permissions. Keep real rows, engine messages and trace fields private,
+even on errors.
 
-The [binary reader](src/reply/sx.rs) accepts the XMLA subset of MS-BINXML v1.
-It limits nesting to 64 elements, attributes to 256 per element, and columns
-to 16,384 per table. String and binary payloads, embedded XML and the name
-tables each have a 16 MiB limit. A 64 MiB decoding budget applies separately
-to each row (including nested tables) and to envelope and schema markup.
-There is no row count limit. See [ADR 4](docs/adr/0004-decode-binary-xml-in-the-driver.md).
+- [Stream results, read metadata and handle retries](docs/driver.md).
+- [View As](docs/driver.md#view-as): Desktop simulates a user name, not role membership.
+- [Trace a query](docs/driver.md#engine-traces): a crash can leave a server trace behind.
+- [Clear the cache](docs/driver.md#clearing-the-cache): this affects **everyone using the model**.
 
-### Retries
-
-On the service, the driver sends a request again when the service is throttling,
-can't be reached, or drops the connection. It waits up to a minute in total;
-`retry_time` changes that, and `on_retry` tells you about each one.
-
-A query whose connection dropped may already have run. So may one that the engine
-stopped because the server was low on memory (`ServerError::is_throttled()`). The
-driver can't tell a query from a command that changes something, so it returns the
-error, unless you allow a second run with `repeat_queries(true)`. Discover requests
-are always safe to repeat. Once a stream has started, a dropped connection or an
-error from the engine always ends it, because you may already have some of its rows.
-
-A session can still end early, for example when the engine moves the model. Then
-`ServerError::is_session_lost()` is true and you need a new connection.
-
-## Risks to know about
-
-- Microsoft supports XMLA only through its own client libraries.
-- Finding a workspace's address on the service takes three calls that we could
-  not find in Microsoft's protocol specification. They can change without
-  notice. See [ADR 3](docs/adr/0003-isolate-undocumented-endpoint-resolution.md).
-- We have only tested the service as a workspace admin.
-
-## Development
-
-```powershell
-cargo fmt --check
-cargo clippy --all-targets
-cargo test
-cargo test --release --lib sx_mutations -- --ignored
-```
-
-The ignored `desktop_binary_parity` test compares both binary modes with
-plain XML. `service_binary_constants` checks compressed binary values and
-a late error in two small queries with retries disabled. Use the environment
-variables in [AGENTS.md](AGENTS.md) and select that single test for a service
-smoke check.
-
-The ignored trace tests **create and delete temporary server traces**.
-With the same target variables set, run only on an approved model:
-
-```powershell
-cargo test --test live -- --ignored trace_local
-cargo test --test live -- --ignored trace_remote
-```
-
-The ignored `view_as` tests read **only a dedicated synthetic Desktop model**.
-Use two calculated tables with no relationships:
-
-```dax
-Orders = DATATABLE("Id", INTEGER, "Owner", STRING, {
-    {1, "viewer@example.invalid"}, {2, "other@example.invalid"},
-    {3, "viewer@example.invalid"}, {4, "other@example.invalid"}
-})
-Vault = DATATABLE("Key", INTEGER, {{42}})
-```
-
-Give three read roles filters on `Orders`: `Odd` uses `MOD([Id], 2) = 1`,
-`Two` uses `[Id] = 2`, and `Mine` uses `[Owner] = USERPRINCIPALNAME()`.
-A fourth read role, `Limited`, has `metadataPermission: none` on `Vault`.
-No members are needed. Refresh the fixture, then run:
-
-```powershell
-$env:XMLA_RS_VIEW_AS_PORT = "12345"  # the fixture's port only
-cargo test --test view_as -- --include-ignored --test-threads=1
-```
-
-Contributor rules are in [AGENTS.md](AGENTS.md), and the reasons behind the main
-choices are in [docs/adr](docs/adr).
+For the API reference, run `cargo doc --open` in the example project and
+select `xmla_rs`. The repository also has a [command-line example](examples/xmla.rs)
+and a [guide to building, testing and contributing](CONTRIBUTING.md).
 
 ## License
 
-[MIT](LICENSE). Adapted code is listed in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md) for adapted code.

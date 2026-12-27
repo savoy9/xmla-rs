@@ -1,0 +1,261 @@
+# Using xmla-rs
+
+Start with a [Desktop or service connection](../README.md#install).
+The snippets below assume an open `connection` and a function returning
+`xmla_rs::Result<()>` unless they create their own connection.
+Calls block. Use one connection per concurrent request. To cancel from
+another thread, get `connection.canceller()` before the request and call
+`cancel()` on that handle. Call `connection.close()?` when you're done;
+dropping the connection leaves the session for the engine to expire.
+
+## Results and errors
+
+`query` and `discover` buffer the whole reply. Read columns in order or
+look up a column by its exact engine name with `rowset.column_index(name)`.
+For several `EVALUATE` statements, a later failure can leave earlier rowsets
+in `ServerError::completed`. Treat those rows and engine messages as private.
+
+```rust
+use xmla_rs::{DiscoverRequest, Error};
+
+match connection.query("EVALUATE ROW(\"answer\", 42)") {
+    Ok(result) => assert_eq!(result.rowsets[0].rows.len(), 1),
+    Err(Error::Server(e)) => {
+        let location = e.primary().and_then(|m| m.location);
+        eprintln!("Query failed at {location:?}");
+        return Err(Error::Server(e));
+    }
+    Err(e) => return Err(e),
+}
+
+let keywords = connection.discover(&DiscoverRequest::new("DISCOVER_KEYWORDS"))?;
+```
+
+## Reusing service connections
+
+For many small service queries, keep the connection open. The driver sends the
+service's routing hint back on the next request on that transport. If you need
+a new session, reuse the same `ConnectOptions` or a clone. Each open asks your
+token source again. For up to one minute, an exact match on token, workspace,
+model and timeout can skip the lookups and reuse the HTTPS pool and capacity
+token, never the session. View As always starts from a fresh lookup.
+
+The options keep one resolution, including both tokens, in memory until it is
+replaced or the last holder is dropped. A missing expiry or less than two minutes
+remaining prevents reuse. Use fresh options to force discovery after a move.
+
+## View As
+
+Use separate sessions for metadata and restricted queries. Cloning the options
+does not change an open session.
+
+```rust
+use xmla_rs::{ConnectOptions, Connection};
+
+let options = ConnectOptions::default();
+let mut metadata = Connection::desktop(port, &options)?;
+let mut restricted = Connection::desktop(
+    port,
+    &options.clone().roles(["Mine"]).effective_user("viewer@example.invalid"),
+)?;
+```
+
+For roles alone, use e.g. `options.roles(["Odd", "Two"])`. Pass individual
+names with the model's spelling and case. An empty list, an empty name or a
+comma in a name is an error. Before returning the connection the driver checks
+the requested user against `DISCOVER_PROPERTIES` and the requested roles against
+`DBSCHEMA_CATALOGS`. An unknown role can be silently dropped by the engine when
+another role is valid. The driver rejects the whole connection in that case.
+There is no fallback to an unrestricted query.
+
+**Desktop** accepts made-up users. Its undocumented `ActAs` command changes
+`USERPRINCIPALNAME()` but does not apply the user's own memberships. Without
+explicit roles it exposed every row in our test, so the driver requires at least
+one role with a user. A read role was denied every `TMSCHEMA` rowset we tried.
+
+**Service.** As a workspace admin we could restrict a session to one model
+role or several, including a dynamic role. The read role could not list tables,
+columns, measures or roles through `TMSCHEMA`. The service needs
+`EffectiveUserName` on every request, not just at sign-in. Microsoft
+[requires a workspace admin for this setting](https://learn.microsoft.com/en-us/analysis-services/instances/connection-string-properties-analysis-services).
+
+With `effective_user` alone, the signed-in admin's own UPN retained full
+access. The service rejected a made-up UPN (`0xC114004C`) and rejected the
+admin's UPN combined with a role with no members (`0xC1180096`), just as it
+rejected an unknown role alone. We have not tested a different real user,
+a successful user-plus-role combination on the service, or a non-admin caller.
+
+During impersonation, errors and warnings retain engine codes and locations
+but omit engine text, which can include user names. Treat result rows (including
+completed results on an error) as private. The driver does not redact data.
+
+## Model metadata
+
+`metadata` reads a `TMSCHEMA` rowset into structs. Kinds, states and references to
+other objects stay as the engine's numbers.
+
+```rust
+use xmla_rs::{Error, tmschema::{Function, Table}};
+
+let tables = connection.metadata::<Table>()?;
+let functions = match connection.metadata::<Function>() {
+    // The model's compatibility level is too low to have functions.
+    Err(Error::Server(e)) if e.is_unavailable() => Vec::new(),
+    result => result?,
+};
+```
+
+The [`tmschema`](../src/tmschema.rs) module lists what it covers. The function
+and calendar readers haven't been tested on populated rowsets. Function columns
+come from the specification; calendar columns are inferred from engine restrictions.
+Use `discover` for other rowsets. Restrict `MDSCHEMA_MEMBERS`: without a filter
+it can return every distinct value in every column, potentially gigabytes of
+private data.
+
+## Clearing the cache
+
+`connection.clear_cache()?` sends [ClearCache](https://learn.microsoft.com/en-us/analysis-services/xmla/xml-elements-commands/clearcache-element-xmla)
+for the connected database only. It affects **everyone using that model**,
+requires more permission than querying, and doesn't unload columns already
+in memory. The driver refuses to clear if it can't identify the database.
+Under View As, an engine refusal keeps its error code but not potentially
+identifying message text. The driver never retries as a different user.
+
+## Engine traces
+
+Use one query session per trace. In this service example, `workspace` and
+`model` are `&str` and `token` is the [quickstart function](../README.md#power-bi-service).
+For `ExecutionMetrics`, give the connection a unique
+application name: the service supplies no session ID on those events. The
+trace accepts the session **or** that name. Reusing the name can capture
+someone else's queries. Tracing isn't available under View As.
+
+```rust
+use std::time::Duration;
+use xmla_rs::{ConnectOptions, Connection, trace::{ActivityId, EventClass::*}};
+
+let options = ConnectOptions::default().application_name(ActivityId::new_v4().to_string());
+let mut connection = Connection::service(workspace, model, token, &options)?;
+let mut trace = connection.start_trace(&[
+    QueryBegin, QueryEnd, VertiPaqSeQueryBegin, VertiPaqSeQueryEnd,
+    VertiPaqSeQueryCacheMatch, DirectQueryBegin, DirectQueryEnd,
+    AggregateTableRewriteQuery, ExecutionMetrics, DaxQueryPlan,
+])?;
+let activity = ActivityId::new_v4();
+let rows = connection.query_with_activity("EVALUATE {1}", activity)?;
+let events = trace.query_events(activity, Duration::from_secs(30))?;
+trace.stop()?;
+```
+
+The subscription reads on another connection while the query runs. The
+result can arrive seconds before the last events. Use a new activity ID
+for each query. `query_events` matches that ID on QueryBegin and uses the
+engine's RequestID for storage events, which have their own ActivityIDs.
+It waits for QueryEnd and, if selected, ExecutionMetrics. For other selections
+or to process events as they arrive, use `trace.recv_timeout` instead and
+check the boundaries yourself. `TraceEvent::fields` returns every raw column.
+**Never log the fields.** They can include DAX, model data and identities.
+
+Discard a measurement on any error. The driver requests a
+[non-dropping trace](https://learn.microsoft.com/en-us/openspecs/sql_server_protocols/ms-ssas/20515850-a7c8-4fea-9649-b9a787243741)
+(`Audit`), which can slow the engine. Keep traces short. A full client buffer,
+warning, unexpected class or early end fails the subscription. `query_events`
+also rejects mixed requests and unmatched storage begin/end events if both
+classes were selected. There's no sequence number to prove an optional event
+or a whole pair was emitted. Check any required fields and compare the events
+with the reported work before computing timings. A missing value isn't zero.
+
+`stop` deletes the trace and reports errors. It does not stop the query;
+use the connection's `canceller` for that. Dropping the trace attempts the
+same cleanup, including on an early return. A killed process or failed delete
+can leave a trace behind. The five-minute stop time isn't deletion.
+
+To recover even from a crash during startup, use
+`connection.start_trace_with_id(&classes, |id| save_id(id))`. The callback
+gets the same ID as `trace.id()` and must save it before returning `Ok(())`.
+An error stops startup before Create. On reconnect, `connection.traces()`
+lists visible objects. If Create never ran, discard the saved ID; there's
+nothing to delete. Only call `connection.delete_trace(id)` for a known
+abandoned trace. It checks that the ID and name both match `xmla-rs-<uuid>`;
+another process may still be using a trace with that prefix.
+
+Both Desktop and the service returned query boundaries, DAX plans and
+metrics. On a Direct Lake model the service also returned VertiPaq begin,
+end and cache match events. It offered no separate Direct Lake class.
+DirectQuery and aggregate rewrite subscriptions were accepted but we didn't
+exercise those paths. The minimum service permission is unknown.
+
+## Large results
+
+`query` and `discover` return the whole result. `query_stream` and `discover_stream`
+hand over each row as it arrives, and keep only that one in memory:
+
+```rust
+use xmla_rs::ResultEvent;
+
+let mut rows = 0;
+for event in connection.query_stream("EVALUATE GENERATESERIES(1, 10000)")? {
+    match event? {
+        ResultEvent::Row(_) => rows += 1,
+        ResultEvent::RowsetEnd => assert_eq!(rows, 10000),
+        _ => {}
+    }
+}
+```
+
+An error can still arrive after good rows, so treat a rowset as complete only once
+its `RowsetEnd` arrives. You can stop reading at any time and use the connection
+again. Dropping the stream doesn't cancel the query. On Desktop, time
+spent processing rows can count against the engine timeout.
+
+## Binary XML
+
+For large reads, request compressed binary XML when opening a connection:
+
+```rust
+use xmla_rs::{ConnectOptions, Encoding};
+
+let options = ConnectOptions::default().encoding(Encoding::SxXpress);
+```
+
+The default is still compressed text XML (`Encoding::Xpress`). On Desktop,
+compressed binary cut total time by 27–39% in paired reads of 100,000 rows
+with three columns. It didn't consistently improve time to the first row.
+Uncompressed binary (`Encoding::Sx`) was slower than compressed text for text
+columns. We verified compressed binary on small service queries, not service
+throughput.
+
+The driver reads the format the engine actually sends. A supported downgrade
+doesn't replay the request. Unknown formats, unsupported binary tokens and
+incompatible values are errors, not a reason to retry as text.
+
+The schema determines cell types. In a variant column, each cell has its own
+type. Currency stays exact, dates use the same microsecond representation as
+text XML, and a blank is not an empty string. Doubles keep the sign sent by
+the engine: binary XML can carry `-0.0` where text XML sends `0`. Embedded
+Discover XML can differ in namespace declarations and scalar formatting.
+
+The [binary reader](../src/reply/sx.rs) accepts the XMLA subset of MS-BINXML v1.
+It limits nesting to 64 elements, attributes to 256 per element, and columns
+to 16,384 per table. String and binary payloads, embedded XML and the name
+tables each have a 16 MiB limit. A 64 MiB decoding budget applies separately
+to each row (including nested tables) and to envelope and schema markup.
+There is no row count limit. See [ADR 4](adr/0004-decode-binary-xml-in-the-driver.md).
+
+## Retries
+
+On the service, the driver sends a request again when the service is throttling,
+can't be reached, or drops the connection. It waits up to a minute in total;
+`retry_time` changes that, and `on_retry` tells you about each one.
+
+A query whose connection dropped may already have run. So may one that the engine
+stopped because the server was low on memory (`ServerError::is_throttled()`). The
+driver can't tell a query from a command that changes something, so it returns the
+error, unless you allow a second run with `repeat_queries(true)`. Discover requests
+are safe to repeat. `query_with_activity` never repeats a query that may have
+run, even with `repeat_queries(true)`. Once a stream has started, a dropped
+connection or an error from the engine always ends it, because you may
+already have some of its rows.
+
+A session can still end early, for example when the engine moves the model. Then
+`ServerError::is_session_lost()` is true and you need a new connection.

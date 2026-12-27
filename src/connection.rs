@@ -11,7 +11,11 @@ use crate::{
 };
 use std::sync::Arc;
 
-/// A session with an engine.
+/// A blocking XMLA session for one Power BI semantic model.
+///
+/// Reuse the session for sequential calls. It runs one request at a time.
+/// Get a [`Canceller`] before starting a request to stop it from another thread.
+/// Use [`Self::query`] for buffered results or [`Self::query_stream`] for large reads.
 ///
 /// Dropping a connection leaves the session for the engine to expire. Call
 /// [`close`](Self::close) to end it at once.
@@ -27,9 +31,12 @@ impl Connection {
     /// `workspace` is the address Power BI shows in a workspace's settings, such as
     /// `powerbi://api.powerbi.com/v1.0/myorg/My workspace`. The token's own tenant is used.
     ///
-    /// `tokens` is asked for a new token whenever the last one is about to expire, so the
-    /// connection can outlive it. An [`AccessToken`](crate::AccessToken) works too if the
-    /// connection won't live that long.
+    /// `model` is the semantic model name, not a report name or ID. The workspace must
+    /// offer XMLA and the caller must have permission to query the model.
+    ///
+    /// Supply a [`TokenSource`] for `https://analysis.windows.net/powerbi/api`.
+    /// The driver asks for a token on open and again as it approaches expiry.
+    /// A single [`AccessToken`](crate::AccessToken) works for a short-lived connection.
     ///
     /// Reuse the same [`ConnectOptions`] or a clone for faster reopens. Each call starts
     /// a new session and asks for a token. Only an exact token, workspace, model and timeout
@@ -128,7 +135,8 @@ impl Connection {
     /// Runs a DAX query and returns one rowset per `EVALUATE`. For results that may not fit in
     /// memory, use [`query_stream`](Self::query_stream).
     ///
-    /// If an `EVALUATE` fails, the error holds the results that were complete before it.
+    /// If an `EVALUATE` fails, [`ServerError::completed`](crate::ServerError::completed)
+    /// holds the results that were complete before it.
     ///
     /// The text goes to the engine unchanged, and an engine also accepts other statements here.
     /// Don't pass text from a source you wouldn't trust with your permissions on the model.
@@ -190,7 +198,11 @@ impl Connection {
         }
     }
 
-    /// Runs a Discover request, which reads metadata about the engine or model.
+    /// Reads one engine or model rowset into memory. Use [`Self::discover_stream`]
+    /// for large replies and [`Self::metadata`] for typed model records.
+    ///
+    /// Restrict `MDSCHEMA_MEMBERS` before requesting it. Otherwise the engine can
+    /// return every distinct value of every column, including private data.
     pub fn discover(&mut self, request: &DiscoverRequest) -> Result<Rowset> {
         let request = self
             .context
@@ -223,14 +235,11 @@ impl Connection {
     /// Reads all rows of a [`tmschema`](crate::tmschema) rowset.
     ///
     /// ```no_run
-    /// use xmla_rs::tmschema::{Measure, Table};
+    /// use xmla_rs::tmschema::Table;
     ///
     /// # fn read(mut connection: xmla_rs::Connection) -> xmla_rs::Result<()> {
     /// let tables = connection.metadata::<Table>()?;
-    /// for measure in connection.metadata::<Measure>()? {
-    ///     let table = tables.iter().find(|t| t.id == measure.table_id);
-    ///     println!("{:?}[{}]", table.map(|t| &t.name), measure.name);
-    /// }
+    /// println!("{} tables", tables.len());
     /// # Ok(())
     /// # }
     /// ```
@@ -295,7 +304,9 @@ impl Connection {
 
     /// Starts a short-lived engine trace of this session on a separate transport.
     /// For ExecutionMetrics, set a unique [`ConnectOptions::application_name`]
-    /// when connecting. See [`trace`] for the filter and lifetime.
+    /// when connecting. Tracing is unavailable under View As. Call [`Trace::stop`]
+    /// to delete the server object and report cleanup errors. See [`trace`] for
+    /// the filter and lifetime.
     pub fn start_trace(&mut self, classes: &[EventClass]) -> Result<Trace> {
         self.start_trace_with_id(classes, |_| Ok(()))
     }
@@ -416,6 +427,16 @@ impl Canceller {
 }
 
 /// A Discover request: which rowset to return, and which rows of it.
+///
+/// Pass the request to [`Connection::discover`] or [`Connection::discover_stream`].
+/// Restrictions are specific to each rowset. For example, to request only measures:
+///
+/// ```
+/// use xmla_rs::DiscoverRequest;
+///
+/// let request = DiscoverRequest::new("MDSCHEMA_MEMBERS")
+///     .restrict("DIMENSION_UNIQUE_NAME", "[Measures]");
+/// ```
 #[derive(Clone, Debug)]
 pub struct DiscoverRequest {
     pub(crate) request_type: String,

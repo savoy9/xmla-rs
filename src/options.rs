@@ -22,8 +22,14 @@ pub enum Encoding {
 
 /// Settings for a [`Connection`](crate::Connection).
 ///
+/// Start with [`ConnectOptions::default`] and set options before opening a session.
+/// The default requests compressed text XML, sets a ten-minute engine timeout and
+/// allows up to one minute of retry delays. Queries that may have run aren't repeated
+/// unless you opt in with [`repeat_queries`](Self::repeat_queries).
+///
 /// Clones share one in-memory service resolution, including credentials. It can be
-/// reused for up to one minute. Use fresh options to force a new lookup.
+/// reused for up to one minute. The credentials may stay in memory longer, until
+/// replaced or the last holder is dropped. Use fresh options to force a new lookup.
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
     pub(crate) last_route: LastRoute,

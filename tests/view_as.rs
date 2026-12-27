@@ -1,4 +1,4 @@
-//! Only for the synthetic Desktop fixture described in the README, never a shared model.
+//! Only for the synthetic Desktop fixture in `CONTRIBUTING.md`, never a shared model.
 
 #![cfg(windows)]
 

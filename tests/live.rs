@@ -1,4 +1,4 @@
-//! Tests against real engines. They are ignored by default; see "Live tests" in `AGENTS.md`.
+//! Tests against real engines. They are ignored by default; see "Live tests" in `CONTRIBUTING.md`.
 //!
 //! Only the separately opted-in trace tests create temporary server objects. No query needs the
 //! model's data. Failure messages can contain metadata from the target, so keep them private.

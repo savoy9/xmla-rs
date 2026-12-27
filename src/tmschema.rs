@@ -9,6 +9,10 @@
 //! that property. For a rowset or column that is not here, use
 //! [`Connection::discover`](crate::Connection::discover). Left out on purpose are the members of
 //! roles, which are people, and data sources, which hold connection details.
+//!
+//! The function and calendar readers have not been tested with populated rowsets.
+//! Function columns follow the specification; calendar columns are inferred from
+//! the restrictions reported by the engine.
 
 use crate::{Error, Result, Rowset, Value};
 use chrono::NaiveDateTime;
