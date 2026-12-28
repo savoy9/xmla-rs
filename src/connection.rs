@@ -186,6 +186,37 @@ impl Connection {
         )
     }
 
+    /// Like [`query`](Self::query), but returns Apache Arrow record batches instead of rows.
+    /// Requires the `arrow` feature. Earlier complete results on engine failure are in
+    /// [`ServerError::completed_arrow`](crate::ServerError::completed_arrow).
+    ///
+    /// ```no_run
+    /// # fn run(connection: &mut xmla_rs::Connection) -> xmla_rs::Result<()> {
+    /// let result = connection.query_arrow("EVALUATE {42}")?;
+    /// assert_eq!(result.rowsets[0].batches[0].num_rows(), 1);
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[cfg(feature = "arrow")]
+    pub fn query_arrow(&mut self, dax: &str) -> Result<crate::ArrowResult> {
+        let request = self.query_request(dax);
+        let attempts = self.canceller.retrier.start(self.query_repeat());
+        crate::transport::exchange_with(
+            ready(&mut self.transport, &self.canceller)?,
+            &request,
+            attempts,
+            crate::ArrowResult::read,
+        )
+    }
+
+    /// Like [`query_stream`](Self::query_stream), but builds Arrow batches as you read.
+    /// Requires the `arrow` feature. Wait for [`ArrowEvent::RowsetEnd`](crate::ArrowEvent::RowsetEnd)
+    /// before treating any batches in that rowset as complete.
+    #[cfg(feature = "arrow")]
+    pub fn query_arrow_stream(&mut self, dax: &str) -> Result<crate::ArrowStream<'_>> {
+        self.query_stream(dax).map(crate::ArrowStream::new)
+    }
+
     fn query_request(&self, dax: &str) -> Request {
         self.context
             .statement(Session::Use(&self.canceller.session), dax)
@@ -526,5 +557,27 @@ mod tests {
         assert!(connection.query_stream("q").unwrap().next().is_some());
         assert_eq!(connection.query("q").unwrap().rowsets[0].rows.len(), 1);
         assert_eq!(opened(), 2);
+    }
+
+    #[cfg(feature = "arrow")]
+    #[test]
+    fn arrow_queries_share_the_session_with_rows_and_discover() {
+        let route = Arc::new(Counted::default());
+        let options = ConnectOptions::default();
+        let retrier = Retrier::new(&options);
+        let mut connection = Connection::open(route.clone(), None, &options, retrier).unwrap();
+        let result = connection.query_arrow("q").unwrap();
+        assert_eq!(result.rowsets[0].batches[0].num_rows(), 1);
+        let rows = connection.discover(&DiscoverRequest::new("test")).unwrap();
+        assert_eq!(rows.rows, [[crate::Value::Integer(1)]]);
+        assert_eq!(route.0.load(Ordering::Relaxed), 1);
+        let mut stream = connection.query_arrow_stream("q").unwrap();
+        assert!(matches!(
+            stream.nth(1),
+            Some(Ok(crate::ArrowEvent::Batch(_)))
+        ));
+        drop(stream);
+        assert_eq!(connection.query("q").unwrap().rowsets[0], rows);
+        assert_eq!(route.0.load(Ordering::Relaxed), 2);
     }
 }

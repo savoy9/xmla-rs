@@ -208,6 +208,69 @@ its `RowsetEnd` arrives. You can stop reading at any time and use the connection
 again. Dropping the stream doesn't cancel the query. On Desktop, time
 spent processing rows can count against the engine timeout.
 
+## Arrow batches
+
+Enable the [optional `arrow` feature](../README.md#apache-arrow-batches).
+`query_arrow` buffers the whole reply. Each `ArrowRowset` has its own
+`schema` even when `batches` is empty. If the engine fails, only fully
+completed sets are in `ServerError::completed_arrow`.
+
+```rust
+let result = connection.query_arrow("EVALUATE {1} EVALUATE {2, 3}")?;
+assert_eq!(result.rowsets.len(), 2);
+assert_eq!(result.rowsets[1].batches[0].num_rows(), 2);
+```
+
+For large queries, read one `arrow_array::RecordBatch` at a time. The
+parser fills columns directly and ends a batch after 4,096 rows, after a
+row brings the batch to 16 MiB of text, or before a warning or result
+boundary. A batch size isn't a completion signal.
+
+```rust
+use xmla_rs::ArrowEvent;
+
+let mut rows = 0;
+for event in connection.query_arrow_stream("EVALUATE GENERATESERIES(1, 10000)")? {
+    match event? {
+        ArrowEvent::RowsetStart(_) => rows = 0,
+        ArrowEvent::Batch(batch) => rows += batch.num_rows(),
+        ArrowEvent::RowsetEnd => assert_eq!(rows, 10000),
+        _ => {}
+    }
+}
+```
+
+Wait for `RowsetEnd` before committing a set, and read to the end to
+detect later errors. A failed set can yield batches but no `RowsetEnd`.
+Stream errors don't repeat results already handed to you. The same retry,
+drop and cancellation rules apply as for row queries.
+
+The engine's schema determines the [Arrow types](../README.md#apache-arrow-batches),
+not the first batch. For instance an all-blank whole number column is
+nullable `Int64`. Variants use the same dense union in every batch:
+
+| Type ID | Child | Arrow type |
+|---|---|---|
+| 0 | `blank` | `Null` |
+| 1 | `integer` | `Int64` |
+| 2 | `double` | `Float64` |
+| 3 | `currency` | `Decimal128(19, 4)` |
+| 4 | `datetime` | `Timestamp(Millisecond, None)` |
+| 5 | `boolean` | `Boolean` |
+| 6 | `text` | `Utf8` |
+
+Unions have no validity bitmap of their own. Check the selected child or
+use `Array::logical_nulls()` for blanks. Columns aren't dictionary encoded.
+The timestamp uses the calendar date and time XMLA sends, including dates
+before 1899-12-30. Unlike `Date64`, it keeps the time visible to readers.
+Rounding to milliseconds (ties toward the later instant) preserves the
+engine's observed 1/300-second steps through year 9999, not arbitrary
+submillisecond fractions. Use rows to keep the original fractions.
+
+Unsupported types and values return `Error::Protocol`, including nested
+tables, XML, integers outside `Int64` and decimals that don't fit the
+currency range exactly at four places. Discover stays row-based.
+
 ## Binary XML
 
 For large reads, request compressed binary XML when opening a connection:

@@ -61,6 +61,11 @@ const QUERIES: [&str; 10] = [
 const LARGE: &str = r#"EVALUATE SELECTCOLUMNS(GENERATESERIES(1, 1000000), "i", [Value],
     "x", SQRT([Value]), "s", "row " & MOD([Value], 97))"#;
 
+#[cfg(any(windows, feature = "arrow"))]
+const VARIANTS: &str = r#"EVALUATE ADDCOLUMNS(GENERATESERIES(1,7),"v",SWITCH([Value],1,TRUE(),2,"s",
+    3,IF([Value]=3,42,"i"),4,IF([Value]=4,CURRENCY(4.0001),"c"),
+    5,IF([Value]=5,1/3,"r"),6,IF([Value]=6,DATE(2000,1,1),"d"),BLANK())) ORDER BY [Value]"#;
+
 /// The most rows to read from one rowset, so that a test can't pull a large one from a shared
 /// capacity by accident.
 const ROW_LIMIT: usize = 10_000;
@@ -684,6 +689,99 @@ fn service_binary_constants() -> xmla_rs::Result<()> {
     connection.close()
 }
 
+#[cfg(feature = "arrow")]
+fn arrow_constants(target: Target) -> xmla_rs::Result<()> {
+    use arrow_array::{
+        cast::AsArray,
+        types::{Decimal128Type, Int64Type, TimestampMillisecondType},
+    };
+    use xmla_rs::ArrowEvent;
+
+    for encoding in [Encoding::Plain, Encoding::SxXpress] {
+        let mut connection = target.connect(encoding);
+        let query = format!(
+            r#"EVALUATE ROW("hi",CURRENCY(922337203685477)+CURRENCY(0.5807),
+                "lo",-CURRENCY(922337203685477)-CURRENCY(0.5808),
+                "early",CONVERT(-7.75,DATETIME),"late",DATE(9999,12,31)+25919999/25920000,
+                "whole",9007199254740993,"empty","","blank",BLANK())
+            {VARIANTS}
+            EVALUATE FILTER({{1}}, [Value] > 1)"#
+        );
+        let result = connection.query_arrow(&query)?;
+        let [first, mixed, empty] = result.rowsets.as_slice() else {
+            panic!("expected three sets")
+        };
+        let batch = &first.batches[0];
+        for (index, value) in [i64::MAX, i64::MIN].into_iter().enumerate() {
+            assert_eq!(
+                batch
+                    .column(index)
+                    .as_primitive::<Decimal128Type>()
+                    .value(0),
+                i128::from(value)
+            );
+        }
+        let time = |i| {
+            batch
+                .column(i)
+                .as_primitive::<TimestampMillisecondType>()
+                .value_as_datetime(0)
+                .unwrap()
+        };
+        assert_eq!(time(2), "1899-12-23T18:00:00".parse().unwrap());
+        assert_eq!(time(3), "9999-12-31T23:59:59.997".parse().unwrap());
+        assert_eq!(
+            batch.column(4).as_primitive::<Int64Type>().value(0),
+            9007199254740993
+        );
+        assert!(
+            batch.column(5).is_valid(0) && batch.column(5).as_string::<i32>().value(0).is_empty()
+        );
+        assert!(batch.column(6).is_null(0));
+        assert_eq!(
+            mixed.batches[0].column(1).as_union().type_ids().as_ref(),
+            &[5, 6, 1, 3, 2, 4, 0]
+        );
+        assert!(empty.batches.is_empty());
+
+        let mut sizes = Vec::new();
+        let mut ends = 0;
+        for event in connection.query_arrow_stream("EVALUATE GENERATESERIES(1, 4097)")? {
+            match event? {
+                ArrowEvent::Batch(batch) => sizes.push(batch.num_rows()),
+                ArrowEvent::RowsetEnd => ends += 1,
+                _ => (),
+            }
+        }
+        assert_eq!(sizes, [4096, 1]);
+        assert_eq!(ends, 1);
+        match connection.query_arrow(QUERIES[8]) {
+            Err(Error::Server(e)) if !e.is_throttled() => {
+                assert_eq!(e.completed_arrow.len(), 1);
+                assert!(e.primary().and_then(|m| m.code).is_some());
+            }
+            Err(e) => return Err(e),
+            Ok(_) => panic!("expected a late engine error"),
+        }
+        connection.close()?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "arrow")]
+#[test]
+#[ignore = "needs a Power BI workspace"]
+fn service_arrow_constants() -> xmla_rs::Result<()> {
+    arrow_constants(Target::service())
+}
+
+#[cfg(all(feature = "arrow", windows))]
+#[test]
+#[ignore = "needs a running Power BI Desktop"]
+fn desktop_arrow_constants() -> xmla_rs::Result<()> {
+    arrow_constants(Target::desktop())
+}
+
 #[test]
 #[ignore = "needs a Power BI workspace"]
 fn service_cancel() {
@@ -783,9 +881,7 @@ fn desktop_binary_parity() -> xmla_rs::Result<()> {
             "blank",BLANK(),"empty","", "exact",CURRENCY(900719925474099)+CURRENCY(0.1234))"#,
         r#"EVALUATE ROW("a",CONVERT(-7.75,DATETIME),"b",CONVERT(-0.25,DATETIME),
             "c",DATE(9999,12,31)+25919999/25920000,"d",DATE(1900,3,1))"#,
-        r#"EVALUATE ADDCOLUMNS(GENERATESERIES(1,7),"v",SWITCH([Value],1,TRUE(),2,"s",
-            3,IF([Value]=3,42,"i"),4,IF([Value]=4,CURRENCY(4.0001),"c"),
-            5,IF([Value]=5,1/3,"r"),6,IF([Value]=6,DATE(2000,1,1),"d"),BLANK())) ORDER BY [Value]"#,
+        VARIANTS,
         r#"EVALUATE SELECTCOLUMNS(GENERATESERIES(0,299),"t",DATE(2024,2,29)+[Value]/25920000) ORDER BY [t]"#,
         r#"EVALUATE ROW("large",REPT("abc<>&",5000), "empty","", "blank",BLANK())"#,
     ];

@@ -139,6 +139,36 @@ For the API reference, run `cargo doc --open` in the example project and
 select `xmla_rs`. The repository also has a [command-line example](examples/xmla.rs)
 and a [guide to building, testing and contributing](CONTRIBUTING.md).
 
+## Apache Arrow batches
+
+If your caller uses Arrow, enable the optional `arrow` feature on the
+development branch (not the tag above):
+
+```sh
+cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --branch main --features arrow
+```
+
+`connection.query_arrow(dax)?` returns one `ArrowRowset` per `EVALUATE`,
+each with a `schema` and a vector of `arrow_array::RecordBatch` values in
+`batches`. For large results, [stream batches](docs/driver.md#arrow-batches)
+with `connection.query_arrow_stream(dax)?`. Wait for `ArrowEvent::RowsetEnd`
+before treating a set as complete: an error can follow good batches.
+
+| Power BI | Arrow |
+|---|---|
+| Whole number | `Int64` |
+| Decimal number | `Float64` |
+| Fixed decimal (currency) | Exact `Decimal128(19, 4)` |
+| Date/time | `Timestamp(Millisecond, None)`, rounded to the nearest millisecond |
+| True/false | `Boolean` |
+| Text | `Utf8`, including empty strings |
+| Variant | Dense union, with a type per cell |
+| Blank | Null in the declared type, not an empty string |
+
+The driver builds batches from text or binary XML. This changes the output,
+not the wire format. Rows remain the default, Discover always returns rows,
+and builds without `arrow` don't depend on Arrow crates.
+
 ## License
 
 [MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md) for adapted code.

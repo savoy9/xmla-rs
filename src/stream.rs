@@ -2,7 +2,7 @@
 
 use crate::{
     Column, Error, Result, ServerError, ServerMessage, Severity, Value,
-    reply::{ReplyEvent, ReplyReader},
+    reply::{EventFor, Output, ReplyEvent, ReplyReader, Rows},
 };
 use std::io::Read;
 
@@ -35,7 +35,6 @@ pub struct ResultStream<'a> {
     reader: ReplyReader<Box<dyn Read + 'a>>,
     messages: Vec<ServerMessage>,
     impersonated: bool,
-    has_failed: bool,
     is_done: bool,
 }
 
@@ -48,7 +47,6 @@ impl<'a> ResultStream<'a> {
             },
             messages: Vec::new(),
             impersonated,
-            has_failed: false,
             is_done: false,
         }
     }
@@ -58,15 +56,24 @@ impl<'a> ResultStream<'a> {
         self.reader.session_id.take()
     }
 
-    fn read_event(&mut self) -> Result<Option<ResultEvent>> {
-        while let Some(event) = self.reader.next()? {
-            let event = match event {
-                ReplyEvent::RowsetStart(columns) => ResultEvent::RowsetStart(columns),
-                ReplyEvent::Row(row) => ResultEvent::Row(row),
-                ReplyEvent::RowsetEnd { complete: true } => ResultEvent::RowsetEnd,
+    fn read_event<O: Output>(&mut self, output: &mut O) -> Result<Option<EventFor<O>>> {
+        let mut failed = false;
+        loop {
+            // After a failure collect diagnostics without writing to the caller's output.
+            let event = if failed {
+                match self.reader.next(&mut Rows)? {
+                    Some(ReplyEvent::Message(m)) => ReplyEvent::Message(m),
+                    Some(_) => continue,
+                    None => break,
+                }
+            } else if let Some(event) = self.reader.next(output)? {
+                event
+            } else {
+                return Ok(None);
+            };
+            match event {
                 ReplyEvent::RowsetEnd { complete: false } => {
-                    self.has_failed = true;
-                    continue;
+                    failed = true;
                 }
                 ReplyEvent::Message(mut message) => {
                     // The engine can quote either the caller or the simulated identity.
@@ -74,33 +81,27 @@ impl<'a> ResultStream<'a> {
                         message.text = "engine message withheld during impersonation".into();
                     }
                     self.messages.push(message.clone());
-                    self.has_failed |= message.severity == Severity::Error;
-                    ResultEvent::Warning(message)
+                    failed |= message.severity == Severity::Error;
+                    if !failed {
+                        return Ok(Some(ReplyEvent::Message(message)));
+                    }
                 }
-            };
-            // What follows a failure can only explain it.
-            if !self.has_failed {
-                return Ok(Some(event));
+                _ => return Ok(Some(event)),
             }
         }
-        match self.has_failed {
-            true => Err(Error::Server(ServerError {
-                messages: std::mem::take(&mut self.messages),
-                completed: Vec::new(),
-            })),
-            false => Ok(None),
-        }
+        Err(Error::Server(ServerError {
+            messages: std::mem::take(&mut self.messages),
+            completed: Vec::new(),
+            #[cfg(feature = "arrow")]
+            completed_arrow: Vec::new(),
+        }))
     }
-}
 
-impl Iterator for ResultStream<'_> {
-    type Item = Result<ResultEvent>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+    pub(crate) fn next_event<O: Output>(&mut self, output: &mut O) -> Option<Result<EventFor<O>>> {
         if self.is_done {
             return None;
         }
-        let event = match self.read_event() {
+        let event = match self.read_event(output) {
             // Parser diagnostics can include names from the response schema.
             Err(Error::Protocol(_)) if self.impersonated => Some(Err(Error::Protocol(
                 "invalid reply during impersonation".into(),
@@ -109,6 +110,19 @@ impl Iterator for ResultStream<'_> {
         };
         self.is_done = !matches!(event, Some(Ok(_)));
         event
+    }
+}
+
+impl Iterator for ResultStream<'_> {
+    type Item = Result<ResultEvent>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(self.next_event(&mut Rows)?.map(|event| match event {
+            ReplyEvent::RowsetStart(columns) => ResultEvent::RowsetStart(columns),
+            ReplyEvent::Row(row) => ResultEvent::Row(row),
+            ReplyEvent::RowsetEnd { .. } => ResultEvent::RowsetEnd,
+            ReplyEvent::Message(message) => ResultEvent::Warning(message),
+        }))
     }
 }
 

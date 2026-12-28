@@ -7,7 +7,12 @@ license = "MIT"
 repository = "https://github.com/savoy9/xmla-rs"
 publish = false
 
+[features]
+arrow = ["dep:arrow-array", "dep:arrow-schema"]
+
 [dependencies]
+arrow-array = { version = "60.2", optional = true }
+arrow-schema = { version = "60.2", optional = true }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 quick-xml = "0.43"

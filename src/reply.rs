@@ -15,20 +15,49 @@ use std::{
 
 mod sx;
 
+#[cfg(feature = "arrow")]
+pub(crate) mod batches;
+
 /// Tags the engine puts around model names and customer content in messages.
 const PRIVACY_TAGS: [&str; 8] = [
     "<ccon>", "</ccon>", "<oii>", "</oii>", "<pii>", "</pii>", "<eupi>", "</eupi>",
 ];
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum ReplyEvent {
-    RowsetStart(Vec<Column>),
-    Row(Vec<Value>),
+pub(crate) enum ReplyEvent<S, T> {
+    RowsetStart(S),
+    Row(T),
     /// `complete` is false when the engine failed while producing the rowset.
     RowsetEnd {
         complete: bool,
     },
     Message(ServerMessage),
+}
+
+pub(crate) type EventFor<O> = ReplyEvent<<O as Output>::Schema, <O as Output>::Row>;
+
+/// The envelope and cell order are common to both result formats.
+pub(crate) trait Output {
+    type Schema;
+    type Row;
+
+    fn start(&mut self, fields: &[Field]) -> Result<Self::Schema>;
+    fn row<R: Read>(&mut self, xml: &mut Xml<R>, fields: &[Field]) -> Result<Self::Row>;
+}
+
+pub(crate) struct Rows;
+
+impl Output for Rows {
+    type Schema = Vec<Column>;
+    type Row = Vec<Value>;
+
+    fn start(&mut self, fields: &[Field]) -> Result<Self::Schema> {
+        Ok(fields.iter().map(|f| f.column.clone()).collect())
+    }
+
+    fn row<R: Read>(&mut self, xml: &mut Xml<R>, fields: &[Field]) -> Result<Self::Row> {
+        read_row(xml, fields)
+    }
 }
 
 pub(crate) struct ReplyReader<R> {
@@ -76,7 +105,7 @@ impl<R: Read> ReplyReader<R> {
     }
 
     /// Returns `None` once the whole reply has been read and was well formed.
-    pub(crate) fn next(&mut self) -> Result<Option<ReplyEvent>> {
+    pub(crate) fn next<O: Output>(&mut self, output: &mut O) -> Result<Option<EventFor<O>>> {
         loop {
             let event = self.xml.next()?;
             match event {
@@ -97,7 +126,7 @@ impl<R: Read> ReplyReader<R> {
                                 return Err(protocol("a second schema before the rowset ended"));
                             }
                             let fields = read_schema(&mut self.xml)?;
-                            let columns = fields.iter().map(|f| f.column.clone()).collect();
+                            let columns = output.start(&fields)?;
                             self.fields = Some(fields);
                             return Ok(Some(ReplyEvent::RowsetStart(columns)));
                         }
@@ -105,7 +134,7 @@ impl<R: Read> ReplyReader<R> {
                             let fields = self.fields.as_deref();
                             let fields =
                                 fields.ok_or_else(|| protocol("a row before its schema"))?;
-                            let row = read_row(&mut self.xml, fields)?;
+                            let row = output.row(&mut self.xml, fields)?;
                             if let Xml::Binary(reader) = &mut self.xml {
                                 reader.end_row();
                             }
@@ -243,7 +272,7 @@ fn protocol(why: impl Into<String>) -> Error {
 }
 
 /// The XML tokenizer and its buffer.
-enum Xml<R> {
+pub(crate) enum Xml<R> {
     Text {
         reader: Reader<BufReader<R>>,
         buf: Vec<u8>,
@@ -358,7 +387,7 @@ fn attribute(e: &BytesStart<'_>, local_name: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-struct Field {
+pub(crate) struct Field {
     element: String,
     declared: Option<String>,
     column: Column,
@@ -480,12 +509,52 @@ fn read_nested<R: Read>(xml: &mut Xml<R>) -> Result<Option<Vec<Field>>> {
 
 /// Reads the cells of a row, through its end tag. A missing cell is blank.
 fn read_row<R: Read>(xml: &mut Xml<R>, fields: &[Field]) -> Result<Vec<Value>> {
-    let binary = matches!(xml, Xml::Binary(_));
     if let Xml::Binary(reader) = xml {
         reader.charge(std::mem::size_of::<Value>() * fields.len())?;
     }
     let mut row = vec![Value::Blank; fields.len()];
     let mut nils = Vec::new();
+    read_cells(xml, fields, |xml, i, field, e| {
+        if field.column.data_type == ColumnType::Table {
+            let nested = if field.is_list {
+                vec![read_cell(xml, e, &field.nested[0])?]
+            } else {
+                read_row(xml, &field.nested)?
+            };
+            // A nested table repeats its element once per row.
+            if let Value::Table(table) = &mut row[i] {
+                table.rows.push(nested);
+            } else {
+                if let Xml::Binary(reader) = xml {
+                    for f in &field.nested {
+                        reader.charge(f.column.name.len() + std::mem::size_of::<Column>())?;
+                    }
+                }
+                let columns = field.nested.iter().map(|f| f.column.clone()).collect();
+                row[i] = Value::Table(Rowset {
+                    columns,
+                    rows: vec![nested],
+                });
+            }
+        } else if row[i] == Value::Blank && !nils.contains(&i) {
+            row[i] = read_cell(xml, e, field)?;
+            if row[i] == Value::Blank {
+                nils.push(i);
+            }
+        } else {
+            return Err(protocol("a scalar column repeats"));
+        }
+        Ok(())
+    })?;
+    Ok(row)
+}
+
+fn read_cells<R: Read>(
+    xml: &mut Xml<R>,
+    fields: &[Field],
+    mut cell: impl FnMut(&mut Xml<R>, usize, &Field, &BytesStart<'_>) -> Result<()>,
+) -> Result<()> {
+    let binary = matches!(xml, Xml::Binary(_));
     let mut expected = 0;
     loop {
         match xml.next()? {
@@ -501,39 +570,9 @@ fn read_row<R: Read>(xml: &mut Xml<R>, fields: &[Field]) -> Result<Vec<Value>> {
                     .or_else(|| fields[..expected].iter().position(is_match))
                     .ok_or_else(|| protocol("a cell without a column"))?;
                 expected = i;
-                let field = &fields[i];
-                if field.column.data_type == ColumnType::Table {
-                    let nested = if field.is_list {
-                        vec![read_cell(xml, &e, &field.nested[0])?]
-                    } else {
-                        read_row(xml, &field.nested)?
-                    };
-                    // A nested table repeats its element once per row.
-                    if let Value::Table(table) = &mut row[i] {
-                        table.rows.push(nested);
-                    } else {
-                        if let Xml::Binary(reader) = xml {
-                            for f in &field.nested {
-                                reader
-                                    .charge(f.column.name.len() + std::mem::size_of::<Column>())?;
-                            }
-                        }
-                        let columns = field.nested.iter().map(|f| f.column.clone()).collect();
-                        row[i] = Value::Table(Rowset {
-                            columns,
-                            rows: vec![nested],
-                        });
-                    }
-                } else if row[i] == Value::Blank && !nils.contains(&i) {
-                    row[i] = read_cell(xml, &e, field)?;
-                    if row[i] == Value::Blank {
-                        nils.push(i);
-                    }
-                } else {
-                    return Err(protocol("a scalar column repeats"));
-                }
+                cell(xml, i, &fields[i], &e)?;
             }
-            Event::End(_) => return Ok(row),
+            Event::End(_) => return Ok(()),
             Event::Text(_) if binary => return Err(protocol("a value outside a cell")),
             Event::Eof => return Err(protocol("the reply ended early")),
             _ => {}
@@ -571,6 +610,21 @@ fn read_cell<R: Read>(xml: &mut Xml<R>, start: &BytesStart<'_>, field: &Field) -
         }),
     }
 }
+
+fn fits_integer(schema: &str, n: i64) -> bool {
+    match schema {
+        "byte" => i8::try_from(n).is_ok(),
+        "short" => i16::try_from(n).is_ok(),
+        "int" => i32::try_from(n).is_ok(),
+        "long" | "integer" => true,
+        "unsignedByte" => u8::try_from(n).is_ok(),
+        "unsignedShort" => u16::try_from(n).is_ok(),
+        "unsignedInt" => u32::try_from(n).is_ok(),
+        "unsignedLong" => n >= 0,
+        _ => false,
+    }
+}
+
 /// Reads an `Error` or `Warning`, through its end tag.
 fn read_message<R: Read>(
     xml: &mut Xml<R>,
