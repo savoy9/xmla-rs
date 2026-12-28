@@ -39,6 +39,8 @@
 //!   On failure, [`ServerError::completed`] can contain earlier results.
 //! - [`Connection::query_stream`] yields [`ResultEvent`]s as rows arrive. Wait for
 //!   [`ResultEvent::RowsetEnd`] before treating a rowset as complete.
+//! - Enable the optional `arrow` feature for `Connection::query_arrow` and
+//!   `Connection::query_arrow_stream`. Both build record batches directly from XMLA.
 //! - [`Connection::metadata`] returns typed [`tmschema`] records. Use
 //!   [`Connection::discover`] for other rowsets or to specify restrictions.
 //!
@@ -46,6 +48,8 @@
 //! messages and [`trace`] events can contain private data. Traces create server
 //! objects; [`Connection::clear_cache`] affects everyone using the model.
 
+#[cfg(feature = "arrow")]
+mod arrow;
 mod connection;
 mod error;
 mod options;
@@ -66,6 +70,8 @@ mod xpress;
 #[cfg(windows)]
 mod desktop;
 
+#[cfg(feature = "arrow")]
+pub use arrow::{ArrowEvent, ArrowResult, ArrowRowset, ArrowStream};
 pub use connection::{Canceller, Connection, DiscoverRequest};
 #[cfg(windows)]
 pub use desktop::{DesktopInstance, find_desktop_instances};

@@ -116,17 +116,24 @@ impl From<Error> for io::Error {
 pub struct ServerError {
     /// What the engine said, warnings included. There is always at least one error.
     pub messages: Vec<ServerMessage>,
-    /// Results that were complete before the failure. The `EVALUATE` that failed is the one at
+    /// Row results that were complete before the failure. For `query`, the failed `EVALUATE` is at
     /// index `completed.len()`; any rows it had already returned are dropped. This is always empty
     /// in the error that ends a [`ResultStream`](crate::ResultStream).
     pub completed: Vec<Rowset>,
+    /// Complete results before a failed [`Connection::query_arrow`](crate::Connection::query_arrow).
+    /// Empty for streams and row queries. The failed rowset is never included.
+    #[cfg(feature = "arrow")]
+    pub completed_arrow: Vec<crate::ArrowRowset>,
 }
 
 impl fmt::Debug for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let completed = self.completed.len();
+        #[cfg(feature = "arrow")]
+        let completed = completed + self.completed_arrow.len();
         f.debug_struct("ServerError")
             .field("messages", &self.messages)
-            .field("completed_rowsets", &self.completed.len())
+            .field("completed_rowsets", &completed)
             .finish()
     }
 }

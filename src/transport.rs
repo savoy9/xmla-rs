@@ -66,11 +66,22 @@ pub(crate) trait Route: Send + Sync {
 pub(crate) fn exchange(
     transport: &mut dyn Transport,
     request: &Request,
-    mut attempts: Attempts<'_>,
+    attempts: Attempts<'_>,
 ) -> Result<Reply> {
+    exchange_with(transport, request, attempts, |body, impersonated| {
+        Reply::read(body, impersonated)
+    })
+}
+
+pub(crate) fn exchange_with<T>(
+    transport: &mut dyn Transport,
+    request: &Request,
+    mut attempts: Attempts<'_>,
+    read: impl Fn(Body<'_>, bool) -> Result<T>,
+) -> Result<T> {
     loop {
         let result = transport.send(request);
-        match result.and_then(|()| Reply::read(transport.reply()?, request.impersonated)) {
+        match result.and_then(|()| read(transport.reply()?, request.impersonated)) {
             Ok(reply) => return Ok(reply),
             Err(e) => attempts.after(e)?,
         }

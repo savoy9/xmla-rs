@@ -1,7 +1,7 @@
 //! Streaming MS-SSAS 2.1.5 subset of MS-BINXML section 2.
 //! Consume cells directly; only SOAP and schema markup need XML events.
 
-use super::{Field, attribute, protocol};
+use super::{Field, attribute, fits_integer, protocol};
 use crate::soap::{SOAP, XMLA};
 use crate::{ColumnType, Error, Result, Value};
 use chrono::{Datelike, NaiveDate, TimeDelta};
@@ -23,7 +23,7 @@ const END: u8 = 0xf7;
 const ATTR: u8 = 0xf6;
 const END_ATTR: u8 = 0xf5;
 
-pub(super) struct Reader<R> {
+pub(crate) struct Reader<R> {
     input: BufReader<R>,
     started: bool,
     has_body: bool,
@@ -691,19 +691,5 @@ impl<R: Read> Reader<R> {
             _ => (),
         }
         Ok(value)
-    }
-}
-
-fn fits_integer(schema: &str, n: i64) -> bool {
-    match schema {
-        "byte" => i8::try_from(n).is_ok(),
-        "short" => i16::try_from(n).is_ok(),
-        "int" => i32::try_from(n).is_ok(),
-        "long" | "integer" => true,
-        "unsignedByte" => u8::try_from(n).is_ok(),
-        "unsignedShort" => u16::try_from(n).is_ok(),
-        "unsignedInt" => u32::try_from(n).is_ok(),
-        "unsignedLong" => n >= 0,
-        _ => false,
     }
 }

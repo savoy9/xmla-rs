@@ -3,6 +3,9 @@
 use super::*;
 use crate::ServerError;
 
+#[cfg(feature = "arrow")]
+mod arrow;
+
 fn sx_sample(discover: bool, schema: &str, value: &[u8]) -> Vec<u8> {
     fn text(data: &mut Vec<u8>, token: u8, s: &str) {
         data.extend([token, s.encode_utf16().count() as u8]);
@@ -200,9 +203,7 @@ fn sx_checks_expanded_names_and_depth() {
     assert!(matches!(sx_read(&data), Err(Error::Protocol(_))));
 }
 
-#[test]
-fn sx_xpress_reads_across_block_boundaries() {
-    let sample = sx_sample(false, "long", &[0x02, 42, 0, 0, 0]);
+fn stored_blocks(sample: &[u8]) -> Vec<u8> {
     let mut packed = Vec::new();
     for chunk in sample.chunks(7) {
         let size = (chunk.len() as u32).to_le_bytes();
@@ -210,6 +211,13 @@ fn sx_xpress_reads_across_block_boundaries() {
         packed.extend(size);
         packed.extend(chunk);
     }
+    packed
+}
+
+#[test]
+fn sx_xpress_reads_across_block_boundaries() {
+    let sample = sx_sample(false, "long", &[0x02, 42, 0, 0, 0]);
+    let mut packed = stored_blocks(&sample);
     let encoding =
         crate::Encoding::from_content_type("Application/Sx+Xpress; charset=utf-8").unwrap();
     let read = |bytes: &[u8]| Reply::read(crate::transport::Body::decode(encoding, bytes), false);
@@ -575,12 +583,12 @@ fn rows_are_available_before_the_reply_ends() {
     let arrived = &reply[..reply.find("</root>").unwrap()];
     let mut reader = ReplyReader::new(arrived.as_bytes());
     assert!(matches!(
-        reader.next(),
+        reader.next(&mut Rows),
         Ok(Some(ReplyEvent::RowsetStart(_)))
     ));
     assert_eq!(
-        reader.next().unwrap(),
+        reader.next(&mut Rows).unwrap(),
         Some(ReplyEvent::Row(vec![Value::Integer(1)]))
     );
-    assert!(reader.next().is_err());
+    assert!(reader.next(&mut Rows).is_err());
 }

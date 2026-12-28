@@ -16,6 +16,9 @@ cargo fmt --check
 cargo clippy --locked --all-targets
 cargo test --locked
 cargo doc --locked --no-deps
+cargo clippy --locked --all-targets --features arrow
+cargo test --locked --features arrow
+cargo doc --locked --no-deps --features arrow
 ```
 
 These commands need no Power BI account, running model or .NET installation.
@@ -75,6 +78,14 @@ az login
 $env:XMLA_RS_TEST_WORKSPACE = "powerbi://api.powerbi.com/v1.0/myorg/Example workspace"
 $env:XMLA_RS_TEST_MODEL = "Example model"
 cargo test --test live -- --ignored --exact service_binary_constants
+```
+
+To check Arrow batches, select the appropriate target below. Both tests
+request plain text and compressed binary XML using only generated values.
+
+```powershell
+cargo test --features arrow --test live -- --ignored --exact desktop_arrow_constants
+cargo test --features arrow --test live -- --ignored --exact service_arrow_constants
 ```
 
 ### Broader read-only checks
