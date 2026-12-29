@@ -30,7 +30,7 @@ binary project and pin the Git tag:
 ```sh
 cargo new xmla-quickstart
 cd xmla-quickstart
-cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.6.0
+cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.7.0
 ```
 
 Choose **one** example and replace `src/main.rs` with it. Both ask the
@@ -142,12 +142,29 @@ For the API reference, run `cargo doc --open` in the example project and
 select `xmla_rs`. The repository also has a [command-line example](examples/xmla.rs)
 and a [guide to building, testing and contributing](CONTRIBUTING.md).
 
+## Query parameters
+
+Pass a `Query` instead of a string to bind values without editing the DAX.
+Leave the `@` in the statement and out of the binding name:
+
+```rust
+use xmla_rs::{Query, Value};
+
+let query = Query::new(r#"EVALUATE ROW("x", @amount)"#)
+    .bind("amount", Value::Integer(42));
+let result = connection.query(query)?;
+```
+
+The same bindings work with streaming, Arrow and `query_with_activity`.
+See [parameter types and limits](docs/query-parameters.md) for currency,
+date/time, blanks and how Power BI matches names.
+
 ## Apache Arrow batches
 
 To read query results as Apache Arrow batches, enable the `arrow` feature:
 
 ```sh
-cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.6.0 --features arrow
+cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.7.0 --features arrow
 ```
 
 `connection.query_arrow(dax)?` returns one `ArrowRowset` per `EVALUATE`,

@@ -80,6 +80,15 @@ $env:XMLA_RS_TEST_MODEL = "Example model"
 cargo test --test live -- --ignored --exact service_binary_constants
 ```
 
+For query parameters, use the corresponding target below. These check typed
+bindings, name matching and error handling with plain and compressed binary
+replies. Omit `--features arrow` to check only rows.
+
+```powershell
+cargo test --features arrow --test live -- --ignored --exact desktop_query_parameters
+cargo test --features arrow --test live -- --ignored --exact service_query_parameters
+```
+
 To check Arrow batches, select the appropriate target below. Both tests
 request plain text and compressed binary XML using only generated values.
 

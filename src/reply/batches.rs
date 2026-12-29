@@ -270,13 +270,9 @@ impl Buffer {
             (Self::Integer(b), Value::Integer(n)) => b.append_value(n),
             (Self::Double(b), Value::Double(n)) => b.append_value(n),
             (Self::Money(b), Value::Decimal(n)) => {
-                let mut scaled = n;
-                scaled.rescale(4);
-                if scaled.scale() != 4 || scaled != n || i64::try_from(scaled.mantissa()).is_err() {
-                    return Err(protocol(
-                        "decimal is not exact in the currency range at scale 4",
-                    ));
-                }
+                let scaled = crate::value::currency(n).ok_or_else(|| {
+                    protocol("decimal is not exact in the currency range at scale 4")
+                })?;
                 b.append_value(scaled.mantissa());
             }
             (Self::Time(b), Value::DateTime(t)) => {

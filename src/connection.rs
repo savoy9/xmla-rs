@@ -1,7 +1,7 @@
 //! Connections, queries and cancelling.
 
 use crate::{
-    ConnectOptions, Error, QueryResult, Result, ResultStream, Rowset, TokenSource,
+    ConnectOptions, Error, Query, QueryResult, Result, ResultStream, Rowset, TokenSource,
     retry::{Repeat, Retrier},
     service,
     soap::{Context, ENGINE, Request, Session, escape},
@@ -140,19 +140,21 @@ impl Connection {
     ///
     /// The text goes to the engine unchanged, and an engine also accepts other statements here.
     /// Don't pass text from a source you wouldn't trust with your permissions on the model.
-    pub fn query(&mut self, dax: &str) -> Result<QueryResult> {
-        self.run(self.query_request(dax), self.query_repeat())
+    ///
+    /// Pass a string or a [`Query`] with typed XMLA parameters.
+    pub fn query<'a>(&mut self, dax: impl Into<Query<'a>>) -> Result<QueryResult> {
+        self.run(self.query_request(dax.into(), None)?, self.query_repeat())
     }
 
     /// Runs a query with a caller-chosen activity ID for [`Trace::query_events`].
     /// Use a fresh [`ActivityId::new_v4()`] for each call. Never repeats a query
     /// that may have run, even with `repeat_queries` enabled.
-    pub fn query_with_activity(&mut self, dax: &str, activity: ActivityId) -> Result<QueryResult> {
-        let request = self.context.statement_with_activity(
-            Session::Use(&self.canceller.session),
-            dax,
-            Some(&activity.to_string()),
-        );
+    pub fn query_with_activity<'a>(
+        &mut self,
+        dax: impl Into<Query<'a>>,
+        activity: ActivityId,
+    ) -> Result<QueryResult> {
+        let request = self.query_request(dax.into(), Some(&activity.to_string()))?;
         self.run(request, Repeat::IfNotRun)
     }
 
@@ -176,8 +178,8 @@ impl Connection {
     ///
     /// The driver can send the query again until its reply starts, by the same rules as `query`. A
     /// connection that drops later is an error in the stream.
-    pub fn query_stream(&mut self, dax: &str) -> Result<ResultStream<'_>> {
-        let request = self.query_request(dax);
+    pub fn query_stream<'a>(&mut self, dax: impl Into<Query<'a>>) -> Result<ResultStream<'_>> {
+        let request = self.query_request(dax.into(), None)?;
         let attempts = self.canceller.retrier.start(self.query_repeat());
         stream(
             ready(&mut self.transport, &self.canceller)?,
@@ -198,8 +200,8 @@ impl Connection {
     /// # }
     /// ```
     #[cfg(feature = "arrow")]
-    pub fn query_arrow(&mut self, dax: &str) -> Result<crate::ArrowResult> {
-        let request = self.query_request(dax);
+    pub fn query_arrow<'a>(&mut self, dax: impl Into<Query<'a>>) -> Result<crate::ArrowResult> {
+        let request = self.query_request(dax.into(), None)?;
         let attempts = self.canceller.retrier.start(self.query_repeat());
         crate::transport::exchange_with(
             ready(&mut self.transport, &self.canceller)?,
@@ -213,13 +215,16 @@ impl Connection {
     /// Requires the `arrow` feature. Wait for [`ArrowEvent::RowsetEnd`](crate::ArrowEvent::RowsetEnd)
     /// before treating any batches in that rowset as complete.
     #[cfg(feature = "arrow")]
-    pub fn query_arrow_stream(&mut self, dax: &str) -> Result<crate::ArrowStream<'_>> {
+    pub fn query_arrow_stream<'a>(
+        &mut self,
+        dax: impl Into<Query<'a>>,
+    ) -> Result<crate::ArrowStream<'_>> {
         self.query_stream(dax).map(crate::ArrowStream::new)
     }
 
-    fn query_request(&self, dax: &str) -> Request {
+    fn query_request(&self, query: Query<'_>, activity: Option<&str>) -> Result<Request> {
         self.context
-            .statement(Session::Use(&self.canceller.session), dax)
+            .query(Session::Use(&self.canceller.session), &query, activity)
     }
 
     fn query_repeat(&self) -> Repeat {

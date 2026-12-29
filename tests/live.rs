@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use xmla_rs::{
-    AccessToken, ColumnType, ConnectOptions, Connection, DiscoverRequest, Encoding, Error,
+    AccessToken, ColumnType, ConnectOptions, Connection, DiscoverRequest, Encoding, Error, Query,
     ResultEvent, Rowset, Value,
     tmschema::{self, MetadataRow},
 };
@@ -648,6 +648,104 @@ fn discover_everything(target: &Target, encoding: Encoding) {
 #[ignore = "needs a Power BI workspace"]
 fn service_matches_adomd() {
     compare_with_adomd(&Target::service());
+}
+
+#[test]
+#[ignore = "needs a Power BI workspace"]
+fn service_query_parameters() -> xmla_rs::Result<()> {
+    query_parameters(Target::service())
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs a running Power BI Desktop"]
+fn desktop_query_parameters() -> xmla_rs::Result<()> {
+    query_parameters(Target::desktop())
+}
+
+fn query_parameters(target: Target) -> xmla_rs::Result<()> {
+    let values = [
+        ("s", Value::Text("  <&\"é😀\r\n_x0041_  ".into())),
+        ("i", Value::Integer(9007199254740993)),
+        (
+            "c",
+            Value::Decimal("-922337203685477.5808".parse().unwrap()),
+        ),
+        ("r", Value::Double(1.0000000000000002)),
+        ("b", Value::Boolean(false)),
+        (
+            "d",
+            Value::DateTime("2024-02-29T13:14:15.120".parse().unwrap()),
+        ),
+        ("n", Value::Blank),
+        ("e", Value::Text(String::new())),
+    ];
+    let mut query = Query::new(
+        r#"EVALUATE ROW("s",@S,"i",@i,"c",@c,"r",@r,"b",@b,"d",@d,
+            "n",@n,"e",@e,"blank",ISBLANK(@n),"empty",ISBLANK(@e))"#,
+    );
+    let mut expected = Vec::new();
+    for (name, value) in values {
+        query = query.bind(name, value.clone());
+        expected.push(value);
+    }
+    expected.extend([Value::Boolean(true), Value::Boolean(false)]);
+    for encoding in [Encoding::Plain, Encoding::SxXpress] {
+        let mut connection = target.connect(encoding);
+        let result = connection.query(query.clone())?;
+        assert_eq!(result.rowsets[0].rows, [expected.clone()]);
+        let mut stream = connection.query_stream(query.clone())?;
+        assert!(matches!(
+            stream.next().transpose()?,
+            Some(ResultEvent::RowsetStart(_))
+        ));
+        assert_eq!(
+            stream.next().transpose()?,
+            Some(ResultEvent::Row(expected.clone()))
+        );
+        assert_eq!(stream.next().transpose()?, Some(ResultEvent::RowsetEnd));
+        assert!(stream.next().is_none());
+        drop(stream);
+        #[cfg(feature = "arrow")]
+        {
+            use arrow_array::{cast::AsArray, types::Int64Type};
+            use xmla_rs::ArrowEvent;
+            let result = connection.query_arrow(query.clone())?;
+            let batch = &result.rowsets[0].batches[0];
+            assert_eq!(
+                batch.column(1).as_primitive::<Int64Type>().value(0),
+                9007199254740993
+            );
+            assert!(batch.column(6).is_null(0) && batch.column(7).is_valid(0));
+            let mut batches = connection.query_arrow_stream(query.clone())?;
+            assert!(
+                matches!(batches.nth(1).transpose()?, Some(ArrowEvent::Batch(b)) if &b == batch)
+            );
+            assert!(matches!(
+                batches.next().transpose()?,
+                Some(ArrowEvent::RowsetEnd)
+            ));
+            assert!(batches.next().is_none());
+        }
+        for (dax, code) in [
+            ("EVALUATE {@p + @missing}", 0xc10e_0004),
+            ("EVALUATE {1}", 0xc13a_004b),
+        ] {
+            let error = connection
+                .query(Query::new(dax).bind("p", Value::Integer(1)))
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Server(e) if e.messages.iter().any(|m| m.code == Some(code)))
+            );
+        }
+        let query = Query::new(r#"EVALUATE ROW("x",ERROR(@p))"#)
+            .bind("p", Value::Text("private marker".into()));
+        let error = connection.query(query).unwrap_err();
+        assert!(matches!(error, Error::Server(_)));
+        assert!(!format!("{error:?} {error}").contains("private marker"));
+        connection.close()?;
+    }
+    Ok(())
 }
 
 #[test]

@@ -117,10 +117,10 @@ impl Iterator for ArrowStream<'_> {
 impl std::iter::FusedIterator for ArrowStream<'_> {}
 
 impl ArrowResult {
-    pub(crate) fn read(body: Body<'_>, impersonated: bool) -> Result<Self> {
+    pub(crate) fn read(body: Body<'_>, redact: bool) -> Result<Self> {
         let mut result = Self::default();
         let mut current = None;
-        for event in ArrowStream::new(ResultStream::new(body, impersonated)) {
+        for event in ArrowStream::new(ResultStream::new(body, redact)) {
             match event {
                 Ok(ArrowEvent::RowsetStart(schema)) => {
                     current = Some(ArrowRowset {

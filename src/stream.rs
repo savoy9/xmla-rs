@@ -34,19 +34,19 @@ pub enum ResultEvent {
 pub struct ResultStream<'a> {
     reader: ReplyReader<Box<dyn Read + 'a>>,
     messages: Vec<ServerMessage>,
-    impersonated: bool,
+    redact: bool,
     is_done: bool,
 }
 
 impl<'a> ResultStream<'a> {
-    pub(crate) fn new(reply: impl Into<crate::transport::Body<'a>>, impersonated: bool) -> Self {
+    pub(crate) fn new(reply: impl Into<crate::transport::Body<'a>>, redact: bool) -> Self {
         Self {
             reader: match reply.into() {
                 crate::transport::Body::Text(input) => ReplyReader::new(input),
                 crate::transport::Body::Binary(input) => ReplyReader::binary(input),
             },
             messages: Vec::new(),
-            impersonated,
+            redact,
             is_done: false,
         }
     }
@@ -76,9 +76,9 @@ impl<'a> ResultStream<'a> {
                     failed = true;
                 }
                 ReplyEvent::Message(mut message) => {
-                    // The engine can quote either the caller or the simulated identity.
-                    if self.impersonated {
-                        message.text = "engine message withheld during impersonation".into();
+                    // The engine can quote identities or parameter values.
+                    if self.redact {
+                        message.text = "engine message withheld".into();
                     }
                     self.messages.push(message.clone());
                     failed |= message.severity == Severity::Error;
@@ -103,8 +103,8 @@ impl<'a> ResultStream<'a> {
         }
         let event = match self.read_event(output) {
             // Parser diagnostics can include names from the response schema.
-            Err(Error::Protocol(_)) if self.impersonated => Some(Err(Error::Protocol(
-                "invalid reply during impersonation".into(),
+            Err(Error::Protocol(_)) if self.redact => Some(Err(Error::Protocol(
+                "invalid reply; details withheld".into(),
             ))),
             other => other.transpose(),
         };

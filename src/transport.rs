@@ -68,8 +68,8 @@ pub(crate) fn exchange(
     request: &Request,
     attempts: Attempts<'_>,
 ) -> Result<Reply> {
-    exchange_with(transport, request, attempts, |body, impersonated| {
-        Reply::read(body, impersonated)
+    exchange_with(transport, request, attempts, |body, redact| {
+        Reply::read(body, redact)
     })
 }
 
@@ -81,7 +81,7 @@ pub(crate) fn exchange_with<T>(
 ) -> Result<T> {
     loop {
         let result = transport.send(request);
-        match result.and_then(|()| read(transport.reply()?, request.impersonated)) {
+        match result.and_then(|()| read(transport.reply()?, request.redact)) {
             Ok(reply) => return Ok(reply),
             Err(e) => attempts.after(e)?,
         }
@@ -98,5 +98,5 @@ pub(crate) fn stream<'a>(
     while let Err(e) = transport.send(request) {
         attempts.after(e)?;
     }
-    Ok(ResultStream::new(transport.reply()?, request.impersonated))
+    Ok(ResultStream::new(transport.reply()?, request.redact))
 }
