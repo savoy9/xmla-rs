@@ -1,10 +1,13 @@
 # xmla-rs
 
-Use xmla-rs to query Power BI from Rust without adding .NET or a Microsoft
-client library to your app. The same code runs DAX queries against a local
-model in Power BI Desktop on Windows or a published model in the Power BI
-service. You can stream typed rows from multiple result tables, list tables
-and measures, and trace how the engine runs a query.
+xmla-rs is a Rust driver for Power BI semantic models. You can run the same
+DAX queries against a local model in Power BI Desktop on Windows and a
+published model in the Power BI service, without installing .NET or a
+Microsoft client library.
+
+Stream each result table as typed rows or [Apache Arrow batches](#apache-arrow-batches)
+without buffering the whole reply. You can also list tables and measures
+and trace how the engine runs a query.
 
 - If you only need one small table from the service, the
   [Execute Queries REST API](https://learn.microsoft.com/en-us/rest/api/power-bi/datasets/execute-queries)
@@ -27,7 +30,7 @@ binary project and pin the Git tag:
 ```sh
 cargo new xmla-quickstart
 cd xmla-quickstart
-cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.5.1
+cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.6.0
 ```
 
 Choose **one** example and replace `src/main.rs` with it. Both ask the
@@ -141,11 +144,10 @@ and a [guide to building, testing and contributing](CONTRIBUTING.md).
 
 ## Apache Arrow batches
 
-If your caller uses Arrow, enable the optional `arrow` feature on the
-development branch (not the tag above):
+To read query results as Apache Arrow batches, enable the `arrow` feature:
 
 ```sh
-cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --branch main --features arrow
+cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.6.0 --features arrow
 ```
 
 `connection.query_arrow(dax)?` returns one `ArrowRowset` per `EVALUATE`,
