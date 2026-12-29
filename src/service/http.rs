@@ -312,13 +312,13 @@ impl Service {
                 ReplyBody::Text(reader) => ReplyBody::from(reader.take(MAX_REFUSAL)),
                 ReplyBody::Binary(reader) => ReplyBody::Binary(Box::new(reader.take(MAX_REFUSAL))),
             };
-            if let Err(Error::Server(e)) = Reply::read(limited, request.impersonated)
+            if let Err(Error::Server(e)) = Reply::read(limited, request.redact)
                 && !matches!(status, 429 | 502..=504)
             {
                 return Err(Error::Server(e));
             }
-        } else if !request.impersonated {
-            // Even a short JSON error identifier could be a role name.
+        } else if !request.redact {
+            // Even a short JSON error identifier could be private.
             let _ = reply
                 .body_mut()
                 .as_reader()
@@ -404,7 +404,9 @@ impl<R: Read> Read for NetworkReader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AccessToken, ConnectOptions, Connection, DiscoverRequest, ResultEvent, Value};
+    use crate::{
+        AccessToken, ConnectOptions, Connection, DiscoverRequest, Query, ResultEvent, Value,
+    };
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -611,7 +613,9 @@ mod tests {
             |_| panic!("unexpected renewal"),
         );
         let mut connection = fake.connect().unwrap();
-        connection.query("q").unwrap();
+        connection
+            .query(Query::new("q").bind("p", Value::Integer(42)))
+            .unwrap();
         let (_, begin) = fake.received.recv().unwrap();
         assert!(begin.contains("<BeginSession"));
         assert!(begin.contains("<Roles>North &amp; South,West</Roles>"));
@@ -620,6 +624,7 @@ mod tests {
         for expected in ["DISCOVER_PROPERTIES", "DBSCHEMA_CATALOGS", "<Statement>q"] {
             let (_, request) = fake.received.recv().unwrap();
             assert!(request.contains(expected));
+            assert_eq!(request.contains("<Parameters "), expected == "<Statement>q");
             assert!(request.contains("SessionId=\"S1\""));
             assert!(!request.contains("<Roles>"));
             assert!(
@@ -782,6 +787,72 @@ mod tests {
                     .contains("<EndSession")
             );
         }
+    }
+
+    #[test]
+    fn bound_values_stay_out_of_diagnostics_and_subsequent_requests() {
+        let fault = "<Fault><faultcode>X.0x1</faultcode><faultstring>secret</faultstring></Fault>";
+        let fake = Fake::new(vec![
+            xml(EMPTY),
+            xml(fault),
+            Reply(403, XML, envelope(fault)),
+            Reply(403, JSON, br#"{"code":"secret"}"#.to_vec()),
+            xml(EMPTY),
+            xml(fault),
+        ]);
+        let mut connection = fake.connect().unwrap();
+        let query = Query::new("EVALUATE {@p}").bind("p", Value::Text("secret".into()));
+        assert!(!format!("{query:?}").contains("secret"));
+        let streamed = connection
+            .query_stream(query.clone())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        for error in [streamed, connection.query(query.clone()).unwrap_err()] {
+            assert!(!format!("{error} {error:?}").contains("secret"));
+            assert!(matches!(error, Error::Server(e) if e.primary().unwrap().code == Some(1)));
+        }
+        assert!(matches!(
+            connection.query(query),
+            Err(Error::Http { code: None, .. })
+        ));
+        connection.canceller().cancel().unwrap();
+        assert!(
+            connection
+                .query("q")
+                .unwrap_err()
+                .to_string()
+                .contains("secret")
+        );
+        let requests: Vec<_> = fake.received.try_iter().map(|(_, body)| body).collect();
+        assert!(requests[4].contains("<Cancel"));
+        assert!(
+            requests[4..]
+                .iter()
+                .all(|body| !body.contains("<Parameters"))
+        );
+    }
+
+    #[test]
+    fn retries_reuse_bindings_but_never_repeat_an_uncertain_traced_query() {
+        let fake = Fake::with(
+            vec![xml(EMPTY), HangUp, xml(ONE), HangUp],
+            ConnectOptions::default().repeat_queries(true),
+            |_| unreachable!(),
+        );
+        let mut connection = fake.connect().unwrap();
+        let query = Query::new("EVALUATE {@p}").bind("p", Value::Integer(1));
+        connection.query(query.clone()).unwrap();
+        let id = crate::trace::ActivityId::new_v4();
+        assert!(connection.query_with_activity(query, id).is_err());
+        assert_eq!(fake.retries().len(), 1);
+        let sent: Vec<_> = fake.received.try_iter().map(|(_, body)| body).collect();
+        assert_eq!(sent[1], sent[2]);
+        assert!(sent[1..].iter().all(|q| q.contains("<Name>p</Name>")));
+        assert!(sent[3].contains(&format!(
+            "<DbpropMsmdActivityID>{id}</DbpropMsmdActivityID>"
+        )));
     }
 
     #[test]

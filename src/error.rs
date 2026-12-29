@@ -218,7 +218,8 @@ pub struct ServerMessage {
     /// The engine's error code, usually written in hexadecimal.
     pub code: Option<u32>,
     /// The message, without the tags the engine puts around names from the model.
-    /// With impersonation, the text is withheld because it can contain identities.
+    /// With impersonation or query parameters, the driver withholds the text
+    /// because it can contain identities or bound values.
     pub text: String,
     /// Where in the query text the problem is.
     pub location: Option<Location>,

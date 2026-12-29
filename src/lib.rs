@@ -33,6 +33,8 @@
 //! connection per query if you run queries in parallel. In async code, run
 //! driver calls on a separate thread.
 //!
+//! Pass a [`Query`] instead of a string to supply typed XMLA parameters.
+//!
 //! # Choose a result format
 //!
 //! - [`Connection::query`] buffers one [`Rowset`] per `EVALUATE` in a [`QueryResult`].
@@ -53,6 +55,7 @@ mod arrow;
 mod connection;
 mod error;
 mod options;
+mod query;
 mod reply;
 mod retry;
 mod rowset;
@@ -77,6 +80,7 @@ pub use connection::{Canceller, Connection, DiscoverRequest};
 pub use desktop::{DesktopInstance, find_desktop_instances};
 pub use error::{Error, Location, Result, ServerError, ServerMessage, Severity};
 pub use options::{ConnectOptions, Encoding};
+pub use query::Query;
 pub use retry::Retry;
 pub use rowset::{Column, QueryResult, Rowset};
 pub use stream::{ResultEvent, ResultStream};

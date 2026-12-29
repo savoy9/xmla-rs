@@ -1,6 +1,6 @@
 //! Request envelopes.
 
-use crate::{ConnectOptions, DiscoverRequest, Encoding, Error, Result};
+use crate::{ConnectOptions, DiscoverRequest, Encoding, Error, Query, Result};
 use std::fmt::Write as _;
 
 pub(crate) const XMLA: &str = "urn:schemas-microsoft-com:xml-analysis";
@@ -37,7 +37,7 @@ pub(crate) struct Request {
     pub(crate) method: Method,
     pub(crate) encoding: Encoding,
     pub(crate) envelope: String,
-    pub(crate) impersonated: bool,
+    pub(crate) redact: bool,
 }
 
 /// The settings every request on a connection repeats.
@@ -77,20 +77,21 @@ impl Context {
     }
 
     pub(crate) fn statement(&self, session: Session<'_>, text: &str) -> Request {
-        self.statement_with_activity(session, text, None)
+        self.execute(session, &format!("<Statement>{}</Statement>", escape(text)))
     }
 
-    pub(crate) fn statement_with_activity(
+    pub(crate) fn query(
         &self,
         session: Session<'_>,
-        text: &str,
+        query: &Query<'_>,
         activity: Option<&str>,
-    ) -> Request {
-        self.execute_with_activity(
+    ) -> Result<Request> {
+        Ok(self.execute_request(
             session,
-            &format!("<Statement>{}</Statement>", escape(text)),
+            &format!("<Statement>{}</Statement>", escape(query.text)),
             activity,
-        )
+            &query.parameters_xml()?,
+        ))
     }
 
     /// Cancels whatever the session is running.
@@ -102,23 +103,26 @@ impl Context {
     }
 
     pub(crate) fn execute(&self, session: Session<'_>, command: &str) -> Request {
-        self.execute_with_activity(session, command, None)
+        self.execute_request(session, command, None, "")
     }
 
-    fn execute_with_activity(
+    fn execute_request(
         &self,
         session: Session<'_>,
         command: &str,
         activity: Option<&str>,
+        parameters: &str,
     ) -> Request {
         let properties = self.properties(session, activity);
-        self.request(
+        let mut request = self.request(
             Method::Execute,
             session,
             &format!(
-                "<Execute xmlns=\"{XMLA}\"><Command>{command}</Command>{properties}</Execute>"
+                "<Execute xmlns=\"{XMLA}\"><Command>{command}</Command>{properties}{parameters}</Execute>"
             ),
-        )
+        );
+        request.redact |= !parameters.is_empty();
+        request
     }
 
     pub(crate) fn discover(
@@ -177,7 +181,7 @@ impl Context {
             method,
             encoding,
             envelope,
-            impersonated: self.options.view_as.enabled(),
+            redact: self.options.view_as.enabled(),
         }
     }
 
@@ -249,6 +253,7 @@ pub(crate) fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Value;
     use quick_xml::events::Event;
     use std::time::Duration;
 
@@ -302,6 +307,118 @@ mod tests {
             "rounds up"
         );
         assert!(request.envelope.contains("SessionId=\"id&quot;1\""));
+    }
+
+    #[test]
+    fn parameters_are_siblings_of_properties_and_never_part_of_the_statement() {
+        let dax = "EVALUATE ROW(\"x\", @p, \"literal\", \"@p\")\r\n// @p & <";
+        let session = Session::Use("s");
+        let mut context = context();
+        context.catalog = None;
+        let query = Query::new(dax);
+        let plain = context.query(session, &query, None).unwrap();
+        assert_eq!(plain.envelope, context.statement(session, dax).envelope);
+        assert!(!plain.redact);
+
+        let name = "p</Name><Value>\"&\r";
+        let text = "  </Value><Name> &amp; \" ]]> é😀\r\n";
+        let query = query
+            .bind(name, Value::Text(text.into()))
+            .bind("p", Value::Integer(1));
+        let request = context.query(session, &query, Some("id")).unwrap();
+        assert!(request.redact);
+        assert_eq!(text_of(&request, "Statement").as_deref(), Some(dax));
+        assert_eq!(
+            text_of(&request, "DbpropMsmdActivityID").as_deref(),
+            Some("id")
+        );
+        assert_eq!(
+            text_of(&request, "DbpropMsmdRequestID").as_deref(),
+            Some("id")
+        );
+        assert!(
+            request
+                .envelope
+                .contains("</Properties><Parameters xmlns:xsi=")
+        );
+        assert!(request.envelope.contains("</Parameters></Execute>"));
+        assert_eq!(request.envelope.matches("<Parameter>").count(), 2);
+        assert!(
+            request
+                .envelope
+                .contains("<Name>p&lt;/Name&gt;&lt;Value&gt;&quot;&amp;&#13;</Name>")
+        );
+        assert!(
+            request.envelope.contains(
+                "  &lt;/Value&gt;&lt;Name&gt; &amp;amp; &quot; ]]&gt; é😀&#13;\n</Value>"
+            )
+        );
+    }
+
+    #[test]
+    fn parameter_wire_types_preserve_precision_and_distinguish_empty_from_blank() {
+        for (value, expected) in [
+            (
+                Value::Text(String::new()),
+                r#"<Value xsi:type="xsd:string"></Value>"#,
+            ),
+            (Value::Blank, r#"<Value xsi:nil="true"/>"#),
+            (
+                Value::Integer(i64::MIN),
+                r#"<Value xsi:type="xsd:long">-9223372036854775808</Value>"#,
+            ),
+            (
+                Value::Boolean(false),
+                r#"<Value xsi:type="xsd:boolean">false</Value>"#,
+            ),
+            (
+                Value::Double(f64::MAX),
+                r#"<Value xsi:type="xsd:double">1.7976931348623157e308</Value>"#,
+            ),
+            (
+                Value::Decimal("-922337203685477.58080".parse().unwrap()),
+                r#"<Value xsi:type="xsd:decimal">-922337203685477.5808</Value>"#,
+            ),
+            (
+                Value::DateTime("2024-02-29T02:03:04.010".parse().unwrap()),
+                r#"<Value xsi:type="xsd:dateTime">2024-02-29T02:03:04.010</Value>"#,
+            ),
+        ] {
+            let query = Query::new("q").bind("p", value);
+            let request = context().query(Session::Use("s"), &query, None).unwrap();
+            assert!(request.envelope.contains(expected));
+        }
+    }
+
+    #[test]
+    fn rejects_parameters_that_cannot_round_trip() {
+        for value in [
+            Value::Text("secret\0".into()),
+            Value::Text("secret\u{ffff}".into()),
+            Value::Double(f64::NAN),
+            Value::Double(f64::INFINITY),
+            Value::Double(-0.0),
+            Value::Decimal("0.00001".parse().unwrap()),
+            Value::Decimal("922337203685477.5808".parse().unwrap()),
+            Value::DateTime("0100-01-01T01:02:03".parse().unwrap()),
+            Value::DateTime("2024-01-01T01:02:03.001".parse().unwrap()),
+            Value::DateTime("2016-12-31T23:59:60".parse().unwrap()),
+            Value::Table(crate::Rowset::default()),
+            Value::Xml("<secret/>".into()),
+            Value::Binary(vec![1]),
+        ] {
+            let query = Query::new("q").bind("p", value);
+            let Err(e @ Error::InvalidInput(_)) = context().query(Session::Use("s"), &query, None)
+            else {
+                panic!("expected invalid parameter")
+            };
+            assert!(!format!("{query:?} {e:?} {e}").contains("secret"));
+        }
+        let query = Query::new("q").bind("bad\u{1}", Value::Blank);
+        assert!(matches!(
+            context().query(Session::Use("s"), &query, None),
+            Err(Error::InvalidInput(_))
+        ));
     }
 
     #[test]

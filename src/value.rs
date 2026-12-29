@@ -6,6 +6,14 @@ use chrono::NaiveDateTime;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
+/// Power BI currency is a signed 64-bit count of ten-thousandths.
+pub(crate) fn currency(n: Decimal) -> Option<Decimal> {
+    let mut scaled = n;
+    scaled.rescale(4);
+    (scaled.scale() == 4 && scaled == n && i64::try_from(scaled.mantissa()).is_ok())
+        .then_some(scaled)
+}
+
 /// One cell.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]

@@ -221,9 +221,9 @@ impl Reply {
     /// Reads to the end of the reply. A failure reported by the engine becomes an error.
     pub(crate) fn read<'a>(
         input: impl Into<crate::transport::Body<'a>>,
-        impersonated: bool,
+        redact: bool,
     ) -> Result<Self> {
-        let mut stream = ResultStream::new(input, impersonated);
+        let mut stream = ResultStream::new(input, redact);
         let (mut rowsets, mut warnings) = (Vec::new(), Vec::new());
         let mut current = Rowset::default();
         for event in stream.by_ref() {
