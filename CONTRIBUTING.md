@@ -135,6 +135,7 @@ variables above and select just one:
 ```powershell
 cargo test --test live -- --ignored --exact trace_local
 cargo test --test live -- --ignored --exact trace_remote
+cargo test --test live -- --ignored --exact trace_deadlines_remote
 ```
 
 ### View As: dedicated synthetic Desktop fixture only

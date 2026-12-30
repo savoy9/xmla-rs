@@ -10,6 +10,7 @@ use crate::{
     transport::{Route, Transport, exchange, stream},
 };
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Instant;
 
 /// A blocking XMLA session for one Power BI semantic model.
 ///
@@ -144,7 +145,11 @@ impl Connection {
     ///
     /// Pass a string or a [`Query`] with typed XMLA parameters.
     pub fn query<'a>(&mut self, dax: impl Into<Query<'a>>) -> Result<QueryResult> {
-        self.run(self.query_request(dax.into(), None)?, self.query_repeat())
+        self.run(
+            self.query_request(dax.into(), None)?,
+            self.query_repeat(),
+            None,
+        )
     }
 
     /// Runs a query with a caller-chosen activity ID for [`Trace::query_events`].
@@ -156,11 +161,16 @@ impl Connection {
         activity: ActivityId,
     ) -> Result<QueryResult> {
         let request = self.query_request(dax.into(), Some(&activity.to_string()))?;
-        self.run(request, Repeat::IfNotRun)
+        self.run(request, Repeat::IfNotRun, Some(activity))
     }
 
-    fn run(&mut self, request: Request, repeat: Repeat) -> Result<QueryResult> {
-        let attempts = self.canceller.start(repeat);
+    fn run(
+        &mut self,
+        request: Request,
+        repeat: Repeat,
+        activity: Option<ActivityId>,
+    ) -> Result<QueryResult> {
+        let attempts = self.canceller.start(repeat, activity)?;
         let reply = exchange(
             ready(&mut self.transport, &self.canceller)?,
             &request,
@@ -181,7 +191,29 @@ impl Connection {
     /// connection that drops later is an error in the stream.
     pub fn query_stream<'a>(&mut self, dax: impl Into<Query<'a>>) -> Result<ResultStream<'_>> {
         let request = self.query_request(dax.into(), None)?;
-        let attempts = self.canceller.start(self.query_repeat());
+        self.stream_query(request, self.query_repeat(), None)
+    }
+
+    /// Streams a query tagged for [`Trace::query_events`]. As with
+    /// [`Self::query_with_activity`], use a fresh ID; a possibly executed query
+    /// is never replayed. To stop early, call [`Canceller::cancel_activity`]
+    /// with that ID before dropping the stream.
+    pub fn query_stream_with_activity<'a>(
+        &mut self,
+        dax: impl Into<Query<'a>>,
+        activity: ActivityId,
+    ) -> Result<ResultStream<'_>> {
+        let request = self.query_request(dax.into(), Some(&activity.to_string()))?;
+        self.stream_query(request, Repeat::IfNotRun, Some(activity))
+    }
+
+    fn stream_query(
+        &mut self,
+        request: Request,
+        repeat: Repeat,
+        activity: Option<ActivityId>,
+    ) -> Result<ResultStream<'_>> {
+        let attempts = self.canceller.start(repeat, activity)?;
         stream(
             ready(&mut self.transport, &self.canceller)?,
             &request,
@@ -203,7 +235,7 @@ impl Connection {
     #[cfg(feature = "arrow")]
     pub fn query_arrow<'a>(&mut self, dax: impl Into<Query<'a>>) -> Result<crate::ArrowResult> {
         let request = self.query_request(dax.into(), None)?;
-        let attempts = self.canceller.start(self.query_repeat());
+        let attempts = self.canceller.start(self.query_repeat(), None)?;
         crate::transport::exchange_with(
             ready(&mut self.transport, &self.canceller)?,
             &request,
@@ -221,6 +253,17 @@ impl Connection {
         dax: impl Into<Query<'a>>,
     ) -> Result<crate::ArrowStream<'_>> {
         self.query_stream(dax).map(crate::ArrowStream::new)
+    }
+
+    /// Like [`Self::query_stream_with_activity`], returning Arrow batches.
+    #[cfg(feature = "arrow")]
+    pub fn query_arrow_stream_with_activity<'a>(
+        &mut self,
+        dax: impl Into<Query<'a>>,
+        activity: ActivityId,
+    ) -> Result<crate::ArrowStream<'_>> {
+        self.query_stream_with_activity(dax, activity)
+            .map(crate::ArrowStream::new)
     }
 
     fn query_request(&self, query: Query<'_>, activity: Option<&str>) -> Result<Request> {
@@ -244,15 +287,9 @@ impl Connection {
         let request = self
             .context
             .discover(Session::Use(&self.canceller.session), request)?;
-        let attempts = self.canceller.start(Repeat::Always);
+        let attempts = self.canceller.start(Repeat::Always, None)?;
         let transport = ready(&mut self.transport, &self.canceller)?;
-        let mut rowsets = exchange(transport, &request, attempts)?.rowsets;
-        match (rowsets.pop(), rowsets.is_empty()) {
-            (Some(rowset), true) => Ok(rowset),
-            _ => Err(Error::Protocol(
-                "a Discover reply without exactly one rowset".into(),
-            )),
-        }
+        single_rowset(exchange(transport, &request, attempts)?.rowsets)
     }
 
     /// Runs a Discover request like [`discover`](Self::discover), and returns its rows as they
@@ -261,7 +298,7 @@ impl Connection {
         let request = self
             .context
             .discover(Session::Use(&self.canceller.session), request)?;
-        let attempts = self.canceller.start(Repeat::Always);
+        let attempts = self.canceller.start(Repeat::Always, None)?;
         stream(
             ready(&mut self.transport, &self.canceller)?,
             &request,
@@ -328,7 +365,7 @@ impl Connection {
         let request = self
             .context
             .execute(Session::Use(&self.canceller.session), &command);
-        match self.run(request, Repeat::IfNotRun) {
+        match self.run(request, Repeat::IfNotRun, None) {
             Err(Error::Server(mut e)) if self.context.options.view_as.enabled() => {
                 // The stream redacts the engine text, which can include either identity.
                 for message in &mut e.messages {
@@ -351,6 +388,58 @@ impl Connection {
         self.start_trace_with_id(classes, |_| Ok(()))
     }
 
+    /// Starts a trace by an absolute deadline, including queued cancels,
+    /// discovery, Create, retries and receipt of the Subscribe schema.
+    /// The deadline does not shorten a ready subscription's lifetime.
+    /// See [`Self::start_trace_with_id_until`] for recovery.
+    pub fn start_trace_until(
+        &mut self,
+        classes: &[EventClass],
+        deadline: Instant,
+    ) -> Result<Trace> {
+        self.start_trace_with_id_until(classes, deadline, |_| Ok(()))
+    }
+
+    /// Like [`Self::start_trace_until`], but records the ID before Create.
+    /// The callback runs on a worker and can outlive the deadline. Returning an
+    /// error or finishing after the deadline prevents Create. If
+    /// [`Error::TraceDeadline`] contains an ID, a Create may still complete.
+    /// Keep the record and check [`Self::traces`] again later on the same target.
+    pub fn start_trace_with_id_until(
+        &mut self,
+        classes: &[EventClass],
+        deadline: Instant,
+        before_create: impl FnOnce(&str) -> Result<()> + Send + 'static,
+    ) -> Result<Trace> {
+        self.check_trace_access()?;
+        let target = self.canceller();
+        let retrier = Retrier::new(&self.context.options);
+        let registration =
+            trace::Registration::new(target.route.clone(), retrier.clone(), &self.context);
+        let owner = registration.clone();
+        let classes = classes.to_vec();
+        trace::run_until(
+            deadline,
+            || owner.deadline_error(),
+            move || {
+                let _budget = retrier.share_budget();
+                let catalog = target.trace_discover(
+                    &DiscoverRequest::new("DISCOVER_TRACE_EVENT_CATEGORIES"),
+                    &retrier,
+                    deadline,
+                )?;
+                Trace::start(
+                    registration,
+                    &target.session,
+                    &classes,
+                    catalog,
+                    before_create,
+                    Some(deadline),
+                )
+            },
+        )
+    }
+
     /// Like [`start_trace`](Self::start_trace), but calls `before_create` with the
     /// generated trace ID before sending Create. Save the ID durably here. Returning
     /// an error prevents creation.
@@ -368,13 +457,16 @@ impl Connection {
         let budget = retrier.share_budget();
         let catalog = self.discover(&DiscoverRequest::new("DISCOVER_TRACE_EVENT_CATEGORIES"))?;
         Trace::start(
-            self.canceller.route.clone(),
-            budget.independent_retrier(),
-            &self.context,
+            trace::Registration::new(
+                self.canceller.route.clone(),
+                budget.independent_retrier(),
+                &self.context,
+            ),
             &self.canceller.session,
             classes,
             catalog,
             before_create,
+            None,
         )
     }
 
@@ -382,10 +474,7 @@ impl Connection {
     pub fn traces(&mut self) -> Result<Vec<TraceInfo>> {
         self.check_trace_access()?;
         // The service can deny DISCOVER_TRACES even to a workspace admin.
-        let metadata = self.discover(
-            &DiscoverRequest::new("DISCOVER_XML_METADATA")
-                .restrict("ObjectExpansion", "ExpandObject"),
-        )?;
+        let metadata = self.discover(&trace_metadata())?;
         trace::list(metadata)
     }
 
@@ -394,18 +483,36 @@ impl Connection {
     pub fn delete_trace(&mut self, id: &str) -> Result<()> {
         let retrier = self.canceller.retrier.clone();
         let budget = retrier.share_budget();
-        if !self
-            .traces()?
-            .iter()
-            .any(|t| t.id == id && t.is_driver_trace())
-        {
-            return Err(Error::InvalidInput("not an existing xmla-rs trace".into()));
-        }
+        check_abandoned_id(&self.traces()?, id)?;
         trace::delete(
             &*self.canceller.route,
             &self.context,
             id,
             budget.independent_retrier().start(Repeat::IfNotRun),
+        )
+    }
+
+    /// Like [`Self::delete_trace`], including the name and ID check in the
+    /// deadline. On [`Error::TraceDeadline`] the trace may still exist. Check
+    /// the saved ID on the same target before retrying.
+    pub fn delete_trace_until(&mut self, id: &str, deadline: Instant) -> Result<()> {
+        self.check_trace_access()?;
+        let target = self.canceller();
+        let owned = id.to_owned();
+        trace::run_until(
+            deadline,
+            || Error::TraceDeadline {
+                trace_id: Some(id.to_owned()),
+            },
+            move || {
+                let retrier = Retrier::new(&target.context.options);
+                let _budget = retrier.share_budget();
+                let metadata = target.trace_discover(&trace_metadata(), &retrier, deadline)?;
+                check_abandoned_id(&trace::list(metadata)?, &owned)?;
+                let attempts = retrier.start(Repeat::IfNotRun).until(Some(deadline));
+                attempts.check_cancelled()?;
+                trace::delete(&*target.route, &target.context, &owned, attempts)
+            },
         )
     }
 
@@ -415,6 +522,7 @@ impl Connection {
                 "traces require a connection without impersonation".into(),
             ));
         }
+
         Ok(())
     }
 
@@ -428,7 +536,7 @@ impl Connection {
         let request = self
             .context
             .statement(Session::End(&self.canceller.session), "");
-        let attempts = self.canceller.start(Repeat::Never);
+        let attempts = self.canceller.start(Repeat::Never, None)?;
         let transport = ready(&mut self.transport, &self.canceller)?;
         match exchange(transport, &request, attempts) {
             // This is also how the engine confirms that the session ended.
@@ -436,6 +544,26 @@ impl Connection {
             other => other.map(|_| ()),
         }
     }
+}
+
+fn trace_metadata() -> DiscoverRequest {
+    DiscoverRequest::new("DISCOVER_XML_METADATA").restrict("ObjectExpansion", "ExpandObject")
+}
+
+fn single_rowset(mut rowsets: Vec<Rowset>) -> Result<Rowset> {
+    match (rowsets.pop(), rowsets.is_empty()) {
+        (Some(rowset), true) => Ok(rowset),
+        _ => Err(Error::Protocol(
+            "a Discover reply without exactly one rowset".into(),
+        )),
+    }
+}
+
+fn check_abandoned_id(traces: &[TraceInfo], id: &str) -> Result<()> {
+    if !traces.iter().any(|t| t.id == id && t.is_driver_trace()) {
+        return Err(Error::InvalidInput("not an existing xmla-rs trace".into()));
+    }
+    Ok(())
 }
 
 /// Replaces a transport that can't be used again. The session doesn't depend on it.
@@ -461,42 +589,83 @@ pub struct Canceller {
 
 #[derive(Default)]
 struct Dispatch {
-    pending: Mutex<usize>,
+    state: Mutex<DispatchState>,
     idle: Condvar,
     serial: Mutex<()>,
+}
+
+#[derive(Default)]
+struct DispatchState {
+    pending: usize,
+    activity: Option<ActivityId>,
+    uncertain_cancel: bool,
 }
 
 struct PendingCancel<'a>(&'a Dispatch);
 
 impl Drop for PendingCancel<'_> {
     fn drop(&mut self) {
-        let mut pending = self
-            .0
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *pending -= 1;
-        if *pending == 0 {
+        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending -= 1;
+        if state.pending == 0 {
             self.0.idle.notify_all();
         }
     }
 }
 
 impl Canceller {
-    fn start(&self, repeat: Repeat) -> Attempts<'_> {
+    // A deadline can return while a Discover reply is still in flight.
+    // Never leave it on the query session or share that session's retry state.
+    fn trace_discover(
+        &self,
+        request: &DiscoverRequest,
+        retrier: &Retrier,
+        deadline: Instant,
+    ) -> Result<Rowset> {
+        let pending = self
+            .dispatch
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (pending, _) = self
+            .dispatch
+            .idle
+            .wait_timeout_while(
+                pending,
+                deadline.saturating_duration_since(Instant::now()),
+                |state| state.pending != 0,
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(pending);
+        let attempts = retrier.start(Repeat::Always).until(Some(deadline));
+        attempts.check_cancelled()?;
+        let request = self.context.discover(Session::Stateless, request)?;
+        let reply = exchange(&mut *self.route.open()?, &request, attempts)?;
+        single_rowset(reply.rowsets)
+    }
+
+    fn start(&self, repeat: Repeat, activity: Option<ActivityId>) -> Result<Attempts<'_>> {
         // Snapshot the generation only after any session-wide Cancel finishes.
         // Release before I/O so the new request itself remains cancellable.
         let pending = self
             .dispatch
-            .pending
+            .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let _gate = self
+        let mut state = self
             .dispatch
             .idle
-            .wait_while(pending, |n| *n != 0)
+            .wait_while(pending, |state| state.pending != 0)
             .unwrap_or_else(PoisonError::into_inner);
-        self.retrier.start(repeat)
+        if state.uncertain_cancel {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "activity cancellation was not confirmed; open a new session",
+            )
+            .into());
+        }
+        state.activity = activity;
+        Ok(self.retrier.start(repeat))
     }
 
     /// Asks the engine to stop what the connection is running, over a separate connection.
@@ -511,12 +680,30 @@ impl Canceller {
     /// A call that is waiting to be retried isn't sent again. It returns the error it was going to
     /// retry. The cancel itself is never retried, because a late one could stop the next request.
     pub fn cancel(&self) -> Result<()> {
+        self.cancel_if(None)
+    }
+
+    /// Sends a session Cancel only if the last request dispatched on this
+    /// connection has this activity ID. Use a fresh ID per query. A call
+    /// before dispatch or after a different request starts is a no-op.
+    /// If delivery cannot be confirmed, subsequent session requests return
+    /// [`Error::Io`] with [`std::io::ErrorKind::ConnectionAborted`]. Reconnect.
+    pub fn cancel_activity(&self, activity: ActivityId) -> Result<()> {
+        self.cancel_if(Some(activity))
+    }
+
+    fn cancel_if(&self, activity: Option<ActivityId>) -> Result<()> {
         // Count queued cancels too: a mutex alone can admit a query between two of them.
-        *self
+        let mut state = self
             .dispatch
-            .pending
+            .state
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) += 1;
+            .unwrap_or_else(PoisonError::into_inner);
+        if activity.is_some() && activity != state.activity {
+            return Ok(());
+        }
+        state.pending += 1;
+        drop(state);
         let _pending = PendingCancel(&self.dispatch);
         let _gate = self
             .dispatch
@@ -526,7 +713,15 @@ impl Canceller {
         self.retrier.cancel();
         let mut transport = self.route.open()?;
         let request = self.context.cancel(&self.session);
-        exchange(&mut *transport, &request, self.retrier.start(Repeat::Never)).map(|_| ())
+        let result = exchange(&mut *transport, &request, self.retrier.start(Repeat::Never));
+        if activity.is_some() && result.is_err() {
+            self.dispatch
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .uncertain_cancel = true;
+        }
+        result.map(|_| ())
     }
 }
 
@@ -674,7 +869,7 @@ mod tests {
             });
             let early = rx.recv_timeout(Duration::from_millis(150));
             s.spawn(|| cancel.cancel().unwrap());
-            while *cancel.dispatch.pending.lock().unwrap() != 2 {
+            while cancel.dispatch.state.lock().unwrap().pending != 2 {
                 thread::yield_now();
             }
             route.resume.wait();
@@ -723,6 +918,97 @@ mod tests {
         assert!(connection.query_stream("q").unwrap().next().is_some());
         assert_eq!(connection.query("q").unwrap().rowsets[0].rows.len(), 1);
         assert_eq!(opened(), 2);
+    }
+
+    #[test]
+    fn a_lost_activity_cancel_reply_prevents_session_reuse() {
+        struct Lost;
+        impl Route for Lost {
+            fn open(&self) -> Result<Box<dyn Transport>> {
+                Ok(Box::new(Lost))
+            }
+        }
+        impl Transport for Lost {
+            fn send(&mut self, request: &Request) -> Result<()> {
+                assert!(request.envelope.contains("<Cancel "));
+                Ok(())
+            }
+
+            fn reply(&mut self) -> Result<crate::transport::Body<'_>> {
+                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())
+            }
+        }
+        let options = ConnectOptions::default();
+        let mut connection = Connection::open(
+            Arc::new(Counted::default()),
+            None,
+            &options,
+            Retrier::new(&options),
+        )
+        .unwrap();
+        connection.canceller.route = Arc::new(Lost);
+        let cancel = connection.canceller();
+        let id = ActivityId::new_v4();
+        let stream = connection.query_stream_with_activity("q", id).unwrap();
+        assert!(cancel.cancel_activity(id).is_err());
+        drop(stream);
+        assert!(
+            matches!(connection.query("next"), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted)
+        );
+    }
+
+    #[test]
+    fn tagged_streams_keep_bindings_and_never_replay_an_uncertain_send() {
+        struct Check(Once);
+        impl Transport for Check {
+            fn send(&mut self, request: &Request) -> Result<()> {
+                self.0.send(request)
+            }
+
+            fn send_with(
+                &mut self,
+                request: &Request,
+                attempts: &Attempts<'_>,
+                streaming: bool,
+            ) -> Result<()> {
+                assert!(streaming && request.redact);
+                assert_eq!(attempts.repeat(), Repeat::IfNotRun);
+                for property in ["DbpropMsmdActivityID", "DbpropMsmdRequestID"] {
+                    assert!(
+                        request
+                            .envelope
+                            .contains(&format!("<{property}>{}", ActivityId::nil()))
+                    );
+                }
+                assert!(request.envelope.contains("<Name>p</Name>"));
+                self.send(request)
+            }
+
+            fn reply(&mut self) -> Result<crate::transport::Body<'_>> {
+                self.0.reply()
+            }
+
+            fn is_ready(&self) -> bool {
+                self.0.is_ready()
+            }
+        }
+        let options = ConnectOptions::default().repeat_queries(true);
+        let route = Arc::new(Counted::default());
+        let mut connection =
+            Connection::open(route.clone(), None, &options, Retrier::new(&options)).unwrap();
+        connection.transport = Box::new(Check(Once { reply: b"" }));
+        let cancel = connection.canceller();
+        let query = Query::new("EVALUATE {@p}").bind("p", crate::Value::Integer(1));
+        let mut rows = connection
+            .query_stream_with_activity(query, ActivityId::nil())
+            .unwrap();
+        assert!(matches!(rows.nth(1), Some(Ok(crate::ResultEvent::Row(_)))));
+        cancel.cancel_activity(ActivityId::nil()).unwrap();
+        drop(rows);
+        let mut next = connection.query_stream("next").unwrap();
+        cancel.cancel_activity(ActivityId::nil()).unwrap();
+        assert!(matches!(next.nth(1), Some(Ok(crate::ResultEvent::Row(_)))));
+        assert_eq!(route.0.load(Ordering::Relaxed), 3);
     }
 
     #[cfg(feature = "arrow")]

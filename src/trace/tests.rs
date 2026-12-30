@@ -34,11 +34,14 @@ fn row(class: EventClass, activity: &str, extra: &str) -> String {
     )
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Recording {
     subscription: String,
     commands: Arc<Mutex<Vec<String>>>,
     stalled: Arc<(Mutex<bool>, Condvar)>,
+    block: Option<&'static str>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+    metadata: String,
 }
 
 impl Route for Recording {
@@ -83,7 +86,24 @@ impl Transport for Replay {
             .lock()
             .unwrap()
             .push(request.envelope.clone());
-        self.1 = if request.envelope.contains("<Subscribe ") {
+        if self.0.block.is_some_and(|s| request.envelope.contains(s)) {
+            let (released, wake) = &*self.0.release;
+            let (_released, wait) = wake
+                .wait_timeout_while(released.lock().unwrap(), Duration::from_secs(5), |v| !*v)
+                .unwrap();
+            assert!(!wait.timed_out(), "blocked command not released");
+        }
+        self.1 = if request.envelope.contains("<BeginSession ") {
+            OK.replace(
+                "<Body>",
+                "<Header><Session SessionId=\"S\"/></Header><Body>",
+            )
+            .into_bytes()
+        } else if request.envelope.contains("DISCOVER_TRACE_EVENT_CATEGORIES") {
+            discover_reply("string", &escape(&category(QueryBegin)))
+        } else if request.envelope.contains("DISCOVER_XML_METADATA") {
+            discover_reply("xmlDocument", &self.0.metadata)
+        } else if request.envelope.contains("<Subscribe ") {
             self.0.subscription.as_bytes().to_vec()
         } else {
             OK.as_bytes().to_vec()
@@ -92,10 +112,55 @@ impl Transport for Replay {
     }
 
     fn reply(&mut self) -> Result<Body<'_>> {
-        if self.1 == SCHEMA.as_bytes() {
+        if self.1 == SCHEMA.as_bytes() || self.1.is_empty() {
             return Ok(self.1.as_slice().chain(Stall(self.0.clone())).into());
         }
         Ok(self.1.as_slice().into())
+    }
+}
+
+fn discover_reply(kind: &str, value: &str) -> Vec<u8> {
+    format!(
+        "<Envelope><Body><DiscoverResponse><root><schema><complexType name=\"row\">\
+                <element name=\"Info\" type=\"{kind}\"/></complexType></schema>\
+                <row><Info>{value}</Info></row></root></DiscoverResponse></Body></Envelope>"
+    )
+    .into_bytes()
+}
+
+fn category(class: EventClass) -> String {
+    let columns: String = [0, 37, 39, 46, 47]
+        .iter()
+        .map(|id| format!("<EVENTCOLUMN><ID>{id}</ID></EVENTCOLUMN>"))
+        .collect();
+    format!(
+        "<EVENTCATEGORY><EVENTLIST><EVENT><ID>{}</ID>\
+                <EVENTCOLUMNLIST>{columns}</EVENTCOLUMNLIST><EVENTSUBCLASS><ID>777</ID></EVENTSUBCLASS>\
+                </EVENT></EVENTLIST></EVENTCATEGORY>",
+        class as u32
+    )
+}
+
+impl Recording {
+    fn connect(&self) -> crate::Connection {
+        let options = ConnectOptions::default();
+        crate::Connection::open(
+            Arc::new(self.clone()),
+            None,
+            &options,
+            Retrier::new(&options),
+        )
+        .unwrap()
+    }
+
+    fn release_and_wait(&self) {
+        *self.release.0.lock().unwrap() = true;
+        self.release.1.notify_all();
+        let end = Instant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&self.commands) != 1 {
+            assert!(Instant::now() < end, "worker still running");
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -110,8 +175,7 @@ fn replay_with_id(
 ) -> (Result<Trace>, Recording) {
     let recording = Recording {
         subscription: body.into(),
-        commands: Arc::default(),
-        stalled: Arc::default(),
+        ..Default::default()
     };
     let context = Context {
         catalog: None,
@@ -122,29 +186,291 @@ fn replay_with_id(
     };
     let mut catalog = Rowset::default();
     for &class in classes {
-        let columns: String = [0, 37, 39, 46, 47]
-            .iter()
-            .map(|id| format!("<EVENTCOLUMN><ID>{id}</ID></EVENTCOLUMN>"))
-            .collect();
-        catalog.rows.push(vec![Value::Text(format!(
-            "<EVENTCATEGORY><EVENTLIST><EVENT><ID>{}</ID>\
-            <EVENTCOLUMNLIST>{columns}</EVENTCOLUMNLIST><EVENTSUBCLASS><ID>777</ID></EVENTSUBCLASS>\
-            </EVENT></EVENTLIST></EVENTCATEGORY>",
-            class as u32
-        ))]);
+        catalog.rows.push(vec![Value::Text(category(class))]);
     }
     (
         Trace::start(
-            Arc::new(recording.clone()),
-            Retrier::new(&context.options),
-            &context,
+            Registration::new(
+                Arc::new(recording.clone()),
+                Retrier::new(&context.options),
+                &context,
+            ),
             "s<1",
             classes,
             catalog,
             |id| before_create(id, &recording),
+            None,
         ),
         recording,
     )
+}
+
+#[test]
+fn queued_cancels_count_against_both_management_deadlines() {
+    let recording = Recording {
+        block: Some("<Cancel "),
+        ..Default::default()
+    };
+    let mut connection = recording.connect();
+    let cancel = connection.canceller();
+    let worker = thread::spawn(move || cancel.cancel());
+    let end = Instant::now() + Duration::from_secs(2);
+    while recording.commands.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < end);
+        thread::yield_now();
+    }
+    let deadline = || Instant::now() + Duration::from_millis(50);
+    assert!(matches!(
+        connection.start_trace_until(&[QueryBegin], deadline()),
+        Err(Error::TraceDeadline { trace_id: None })
+    ));
+    let id = format!("{PREFIX}{ACTIVITY}");
+    assert!(
+        matches!(connection.delete_trace_until(&id, deadline()), Err(Error::TraceDeadline { trace_id: Some(saved) }) if saved == id)
+    );
+    drop(connection);
+    recording.release_and_wait();
+    worker.join().unwrap().unwrap();
+    assert_eq!(recording.commands.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn late_discovery_or_id_save_cannot_create_a_trace() {
+    for block in [Some("DISCOVER_TRACE_EVENT_CATEGORIES"), None] {
+        let recording = Recording {
+            block,
+            ..Default::default()
+        };
+        let release = recording.release.clone();
+        let result = recording.connect().start_trace_with_id_until(
+            &[QueryBegin],
+            Instant::now() + Duration::from_millis(150),
+            move |_| {
+                assert!(block.is_none());
+                let (_released, wait) = release
+                    .1
+                    .wait_timeout_while(release.0.lock().unwrap(), Duration::from_secs(5), |v| !*v)
+                    .unwrap();
+                assert!(!wait.timed_out());
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Error::TraceDeadline { trace_id: None })
+        ));
+        recording.release_and_wait();
+        assert_eq!(recording.commands.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn late_create_and_stalled_readiness_return_the_saved_id_without_waiting_for_cleanup() {
+    for block in ["<Create ", "<Delete "] {
+        let recording = Recording {
+            block: Some(block),
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let result = recording.connect().start_trace_with_id_until(
+            &[QueryBegin],
+            start + Duration::from_millis(200),
+            move |id| {
+                tx.send(id.to_owned()).unwrap();
+                Ok(())
+            },
+        );
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let id = rx.try_recv().unwrap();
+        assert!(
+            matches!(result, Err(Error::TraceDeadline { trace_id: Some(saved) }) if saved == id)
+        );
+        recording.release_and_wait();
+        let commands = recording.commands.lock().unwrap();
+        assert!(
+            commands
+                .last()
+                .unwrap()
+                .contains(&format!("<TraceID>{id}</TraceID>"))
+        );
+        assert_eq!(
+            commands.iter().filter(|c| c.contains("<Delete ")).count(),
+            1
+        );
+        assert_eq!(
+            commands.iter().any(|c| c.contains("<Subscribe ")),
+            block == "<Delete "
+        );
+    }
+}
+
+#[test]
+fn stop_bounds_deletion_and_never_replays_a_late_delete() {
+    for block in [None, Some("<Delete ")] {
+        let recording = Recording {
+            subscription: SCHEMA.into(),
+            block,
+            ..Default::default()
+        };
+        let trace = recording
+            .connect()
+            .start_trace_until(&[QueryBegin], Instant::now() + Duration::from_secs(2))
+            .unwrap();
+        let id = trace.id().to_owned();
+        let result = trace.stop_until(Instant::now() + Duration::from_millis(200));
+        if block.is_some() {
+            assert!(
+                matches!(result, Err(Error::TraceDeadline { trace_id: Some(saved) }) if saved == id)
+            );
+        } else {
+            result.unwrap();
+        }
+        recording.release_and_wait();
+        assert!(*recording.stalled.0.lock().unwrap());
+        assert_eq!(
+            recording
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|c| c.contains("<Delete "))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn bounded_delete_still_checks_the_name_and_reports_an_in_flight_delete() {
+    let id = format!("{PREFIX}{ACTIVITY}");
+    for (name, block) in [("other", None), (&*id, Some("<Delete ")), (&*id, None)] {
+        let recording = Recording {
+            metadata: format!(
+                "<Server><Traces><Trace><ID>{id}</ID><Name>{name}</Name></Trace></Traces></Server>"
+            ),
+            block,
+            ..Default::default()
+        };
+        let result = recording
+            .connect()
+            .delete_trace_until(&id, Instant::now() + Duration::from_millis(200));
+        if name != id {
+            assert!(matches!(result, Err(Error::InvalidInput(_))));
+        } else if block.is_some() {
+            assert!(
+                matches!(result, Err(Error::TraceDeadline { trace_id: Some(saved) }) if saved == id)
+            );
+        } else {
+            result.unwrap();
+        }
+        recording.release_and_wait();
+        assert_eq!(
+            recording
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("<Delete ")),
+            name == id
+        );
+    }
+}
+
+#[test]
+fn paused_wait_keeps_request_storage_and_metrics_together_in_issue_order() {
+    let classes = [
+        QueryBegin,
+        VertiPaqSeQueryBegin,
+        VertiPaqSeQueryEnd,
+        QueryEnd,
+        ExecutionMetrics,
+    ];
+    let next = ActivityId::new_v4();
+    let events = |id: &str| {
+        classes
+            .iter()
+            .map(|&class| {
+                row(
+                    class,
+                    if matches!(class, VertiPaqSeQueryBegin | VertiPaqSeQueryEnd) {
+                        "child"
+                    } else {
+                        id
+                    },
+                    "",
+                )
+            })
+            .collect::<String>()
+    };
+    let body = format!(
+        "{SCHEMA}{}{}{END}",
+        events(ACTIVITY),
+        events(&next.to_string())
+    );
+    let (trace, _) = replay(&body, &classes);
+    let mut trace = trace.unwrap();
+    // Queue both complete queries before counting cancellation polls.
+    assert!(matches!(
+        trace.join(),
+        Err(Error::IncompleteTrace("subscription ended early"))
+    ));
+    let activity = ACTIVITY.parse().unwrap();
+    let deadline = || Instant::now() + Duration::from_secs(2);
+    // Stop between each pair of events, including QueryEnd and ExecutionMetrics.
+    for _ in 1..classes.len() {
+        let mut first = true;
+        assert!(
+            trace
+                .query_events_until(activity, deadline(), || !std::mem::take(&mut first))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            trace.recv_timeout(Duration::ZERO),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            trace.query_events_until(next, deadline(), || false),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(
+            trace
+                .query_events_until(activity, Instant::now(), || false)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let events = trace
+        .query_events_until(activity, deadline(), || false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(events.iter().map(|e| e.class).collect::<Vec<_>>(), classes);
+    assert_eq!(
+        trace
+            .query_events(next, Duration::from_secs(2))
+            .unwrap()
+            .len(),
+        classes.len()
+    );
+}
+
+#[test]
+fn cancelling_an_idle_wait_leaves_the_subscriber_running() {
+    let (trace, recording) = replay(SCHEMA, &[QueryBegin, QueryEnd]);
+    let mut trace = trace.unwrap();
+    let start = Instant::now();
+    let events = trace
+        .query_events_until(
+            ActivityId::new_v4(),
+            start + Duration::from_secs(10),
+            || start.elapsed() >= Duration::from_millis(30),
+        )
+        .unwrap();
+    assert!(events.is_none());
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(!*recording.stalled.0.lock().unwrap());
+    trace.stop().unwrap();
 }
 
 #[test]

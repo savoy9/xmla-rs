@@ -52,6 +52,14 @@ pub enum Error {
     Protocol(String),
     /// Discard the measurement. The trace ended, timed out or is missing events.
     IncompleteTrace(&'static str),
+    /// The caller's trace management deadline elapsed. An in-flight command can
+    /// still finish. This is not a subscription or query timeout.
+    TraceDeadline {
+        /// If present, the trace may still exist. Reconcile this ID on the same
+        /// target before discarding the ownership record. `None` means no Create
+        /// could run or deletion was confirmed.
+        trace_id: Option<String>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -79,6 +87,10 @@ impl fmt::Display for Error {
             Self::UntrustedHost(host) => write!(f, "refused to contact untrusted host {host:?}"),
             Self::Protocol(why) => write!(f, "unexpected reply: {why}"),
             Self::IncompleteTrace(why) => write!(f, "incomplete trace: {why}"),
+            Self::TraceDeadline { trace_id: Some(_) } => {
+                f.write_str("trace deadline elapsed; the trace may still exist")
+            }
+            Self::TraceDeadline { trace_id: None } => f.write_str("trace deadline elapsed"),
         }
     }
 }

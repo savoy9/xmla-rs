@@ -17,7 +17,8 @@ fn run(connection: &mut Connection, dax: &str) -> xmla_rs::Result<()> {
 }
 ```
 
-`query_stream`, `query_with_activity`, `query_arrow` and `query_arrow_stream`
+`query_stream`, `query_with_activity`, `query_stream_with_activity`, `query_arrow`,
+`query_arrow_stream` and `query_arrow_stream_with_activity`
 take the same `Query`. Bindings belong to one call, not to the session.
 Retries resend the same request. A string or a `Query` with no bindings
 sends no `Parameters` element.

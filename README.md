@@ -30,7 +30,7 @@ binary project and pin the Git tag:
 ```sh
 cargo new xmla-quickstart
 cd xmla-quickstart
-cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.8.0
+cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.9.0
 ```
 
 Choose **one** example and replace `src/main.rs` with it. Both ask the
@@ -155,7 +155,7 @@ let query = Query::new(r#"EVALUATE ROW("x", @amount)"#)
 let result = connection.query(query)?;
 ```
 
-The same bindings work with streaming, Arrow and `query_with_activity`.
+The same bindings work with streaming, Arrow and activity-tagged queries.
 See [parameter types and limits](docs/query-parameters.md) for currency,
 date/time, blanks and how Power BI matches names.
 
@@ -164,7 +164,7 @@ date/time, blanks and how Power BI matches names.
 To read query results as Apache Arrow batches, enable the `arrow` feature:
 
 ```sh
-cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.8.0 --features arrow
+cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.9.0 --features arrow
 ```
 
 `connection.query_arrow(dax)?` returns one `ArrowRowset` per `EVALUATE`,

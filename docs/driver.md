@@ -200,6 +200,87 @@ nothing to delete. Only call `connection.delete_trace(id)` for a known
 abandoned trace. It checks that the ID and name both match `xmla-rs-<uuid>`;
 another process may still be using a trace with that prefix.
 
+### Profiling with a deadline
+
+Pass the **same `std::time::Instant`** to `start_trace_until`, `query_events_until`
+and `stop_until` to spend one budget, not a new timeout at each step. Startup
+includes queued cancels, event discovery, Create, retries and the wait for
+the Subscribe schema. It replaces the usual 30-second readiness wait, not the
+engine's limits or the lifetime of a ready trace. `delete_trace_until(id, deadline)`
+includes the ownership-name check. The caller sets the budget and decides
+whether to reserve time for cleanup.
+
+```rust
+use std::time::{Duration, Instant};
+use xmla_rs::{ResultEvent, trace::{ActivityId, EventClass::*}};
+
+let deadline = Instant::now() + Duration::from_secs(60);
+let mut trace = connection.start_trace_until(&[QueryBegin, QueryEnd], deadline)?;
+let activity = ActivityId::new_v4();
+let cancel = connection.canceller();
+let (read, events) = std::thread::scope(|scope| {
+    let collector = scope.spawn(|| trace.query_events_until(activity, deadline, || false));
+    let read = (|| -> xmla_rs::Result<()> {
+        let mut stream = connection.query_stream_with_activity(
+            "EVALUATE GENERATESERIES(1, 10000)", activity,
+        )?;
+        let mut rows = 0;
+        for event in &mut stream {
+            if let ResultEvent::Row(_) = event? {
+                rows += 1;
+                if rows == 100 {
+                    cancel.cancel_activity(activity)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    })();
+    (read, collector.join().unwrap())
+});
+trace.stop_until(deadline)?;
+read?;
+let events = events?; // None means the wait stopped, not that the query did no work.
+```
+
+`query_stream_with_activity` takes a string or a bound `Query`. With `arrow`,
+`query_arrow_stream_with_activity` yields batches instead. Neither repeats a
+query that may have run, even with `repeat_queries`. A row limit bounds what
+you read, not how much work Power BI has already done. A cancelled query can
+lack its final events; don't treat a truncated run as a complete measurement.
+Trace deadlines don't cancel a query. For a query timer get `canceller()`
+before starting and use `cancel_activity(activity)` with a **fresh ID per
+query**. Power BI's Cancel targets the session. The driver skips a stale
+ID, and the next request waits for queued cancels. A cancel before dispatch
+is a no-op, so check the budget before starting too. If the driver can't
+confirm delivery it rejects further session requests with `ConnectionAborted`;
+reconnect. Otherwise drop the stream and reuse the session unless
+`is_session_lost()` reports otherwise. With plain `cancel()`, disarm and
+join the timer before reuse: it targets whatever is running when called.
+
+To pause just the collector, replace `|| false` with a nonblocking check such
+as `|| flag.load(Ordering::Relaxed)` on a shared `AtomicBool`. `Ok(None)`
+means cancelled or out of time. **Before stopping the trace**, call
+`trace.query_events_until(activity, new_deadline, || false)` to resume. It
+returns one complete vector, including any events already consumed. Don't
+switch activities or use raw reads mid-query. A completed query can win a
+race with cancellation. The subscriber continues to fill the buffer while
+paused; overflow and broken subscriptions are errors, not pauses.
+
+For crash recovery use `start_trace_with_id_until(&classes, deadline, save_id)`.
+The callback must be `Send + 'static`: it runs on a worker and may finish
+after the caller returns. A late callback cannot start Create. The deadline
+bounds the caller's wait, not in-flight server work, token renewal or cleanup.
+`stop_until` consumes the handle even on failure. Match `Error::TraceDeadline`:
+
+- `trace_id: None`: no Create could run, or deletion was confirmed.
+- `trace_id: Some(id)`: keep the ownership record. Check `traces()` on the
+  same target and use `delete_trace_until(&id, fresh_deadline)` for a matching
+  abandoned trace. A late Create can race an early check, so recheck after
+  outstanding work settles. A late Delete may have already removed it.
+
+On other errors, keep the saved ID until you have confirmed cleanup.
+
 Both Desktop and the service returned query boundaries, DAX plans and
 metrics. On a Direct Lake model the service also returned VertiPaq begin,
 end and cache match events. It offered no separate Direct Lake class.

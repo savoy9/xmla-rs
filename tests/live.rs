@@ -235,6 +235,79 @@ fn trace_remote() -> xmla_rs::Result<()> {
 }
 
 #[test]
+#[ignore = "creates temporary traces on the configured service model"]
+fn trace_deadlines_remote() -> xmla_rs::Result<()> {
+    use xmla_rs::trace::{ActivityId, EventClass::*};
+    let options = ConnectOptions::default()
+        .application_name(ActivityId::new_v4().to_string())
+        .timeout(Duration::from_secs(60));
+    let Target::Service { workspace, model } = Target::service() else {
+        unreachable!()
+    };
+    let connect = || Connection::service(&workspace, &model, az_token, &options);
+    let mut c = connect()?;
+    let deadline = || Instant::now() + Duration::from_secs(60);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let run = (|| -> xmla_rs::Result<()> {
+        let mut trace =
+            c.start_trace_with_id_until(&[QueryBegin, QueryEnd], deadline(), move |id| {
+                tx.send(id.to_owned()).unwrap();
+                Ok(())
+            })?;
+        let id = ActivityId::new_v4();
+        let query = Query::new("EVALUATE {@n}").bind("n", Value::Integer(42));
+        let rows = c
+            .query_stream_with_activity(query, id)?
+            .collect::<xmla_rs::Result<Vec<_>>>()?;
+        assert!(matches!(&rows[1], ResultEvent::Row(row) if row == &[Value::Integer(42)]));
+        assert!(trace.query_events_until(id, deadline(), || true)?.is_none());
+        let events = trace
+            .query_events_until(id, deadline(), || false)?
+            .expect("events by deadline");
+        assert_eq!(
+            events.iter().map(|e| e.class).collect::<Vec<_>>(),
+            [QueryBegin, QueryEnd]
+        );
+        let cancel = c.canceller();
+        let large = ActivityId::new_v4();
+        let mut stream = c.query_stream_with_activity(LARGE, large)?;
+        assert!(matches!(
+            stream.nth(1).transpose()?,
+            Some(ResultEvent::Row(_))
+        ));
+        cancel.cancel_activity(large)?;
+        drop(stream);
+        assert_eq!(
+            c.query("EVALUATE {1}")?.rowsets[0].rows,
+            [[Value::Integer(1)]]
+        );
+        trace.stop_until(deadline())
+    })();
+    // Use a fresh session even if the profiled one failed.
+    let mut cleanup = connect()?;
+    for id in rx {
+        if cleanup.traces()?.iter().any(|t| t.id == id) {
+            cleanup.delete_trace(&id)?;
+            assert!(run.is_err(), "stop left the server trace behind");
+        }
+    }
+    run?;
+    let trace = c.start_trace_until(&[QueryBegin], deadline())?;
+    let id = trace.id().to_owned();
+    let result = trace.stop_until(Instant::now());
+    if let Err(error) = cleanup.delete_trace_until(&id, deadline()) {
+        if cleanup.traces()?.iter().any(|t| t.id == id) {
+            cleanup.delete_trace(&id)?;
+        }
+        return Err(error);
+    }
+    assert!(matches!(result, Err(Error::TraceDeadline { trace_id: Some(saved) }) if saved == id));
+    assert!(!cleanup.traces()?.iter().any(|t| t.id == id));
+    cleanup.close()?;
+    c.close()
+}
+
+#[test]
 #[ignore = "creates temporary traces on the configured Desktop model"]
 fn trace_local() -> xmla_rs::Result<()> {
     trace_round_trip(Target::desktop())
