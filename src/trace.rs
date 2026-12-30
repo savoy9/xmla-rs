@@ -36,6 +36,8 @@
 //! Use [`Connection::traces`](crate::Connection::traces)
 //! and [`Connection::delete_trace`](crate::Connection::delete_trace) for abandoned traces.
 
+mod deadline;
+pub(crate) use deadline::run_until;
 mod event;
 mod metadata;
 #[cfg(test)]
@@ -55,6 +57,7 @@ use crate::{
 use std::{
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
@@ -64,50 +67,72 @@ use std::{
 const PREFIX: &str = "xmla-rs-";
 const LIFETIME: Duration = Duration::from_secs(300);
 
-fn command(route: &dyn Route, context: &Context, xml: &str, attempts: Attempts<'_>) -> Result<()> {
-    let request = context.execute(Session::Stateless, xml);
-    exchange(&mut *route.open()?, &request, attempts)?;
-    Ok(())
-}
-
 pub(crate) fn delete(
     route: &dyn Route,
     context: &Context,
     id: &str,
     attempts: Attempts<'_>,
 ) -> Result<()> {
-    command(
-        route,
-        context,
+    let request = context.execute(
+        Session::Stateless,
         &format!(
             "<Delete xmlns=\"{ENGINE}\"><Object><TraceID>{}</TraceID></Object></Delete>",
             escape(id)
         ),
-        attempts,
-    )
+    );
+    exchange(&mut *route.open()?, &request, attempts)?;
+    Ok(())
 }
 
-struct Registration {
+pub(crate) struct Registration {
     id: String,
     route: Arc<dyn Route>,
     context: Context,
-    deleted: Mutex<bool>,
+    removing: Mutex<()>,
+    may_exist: AtomicBool,
     interrupt: Interrupt,
     retrier: Arc<Retrier>,
 }
 
 impl Registration {
-    fn remove(&self, repeat: Repeat) -> Result<()> {
+    pub(crate) fn deadline_error(&self) -> Error {
+        Error::TraceDeadline {
+            trace_id: self
+                .may_exist
+                .load(Ordering::SeqCst)
+                .then(|| self.id.clone()),
+        }
+    }
+
+    pub(crate) fn new(
+        route: Arc<dyn Route>,
+        retrier: Arc<Retrier>,
+        context: &Context,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id: format!("{PREFIX}{}", ActivityId::new_v4()),
+            route,
+            context: context.clone(),
+            removing: Mutex::default(),
+            may_exist: AtomicBool::new(false),
+            interrupt: Interrupt::default(),
+            retrier,
+        })
+    }
+
+    fn remove(&self, repeat: Repeat, deadline: Option<Instant>) -> Result<()> {
         self.interrupt.stop();
         self.retrier.cancel();
-        let mut deleted = self
-            .deleted
+        let _guard = self
+            .removing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*deleted {
+        if self.may_exist.load(Ordering::SeqCst) {
             let retrier = Retrier::new(&self.context.options);
-            delete(&*self.route, &self.context, &self.id, retrier.start(repeat))?;
-            *deleted = true;
+            let attempts = retrier.start(repeat).until(deadline);
+            attempts.check_cancelled()?;
+            delete(&*self.route, &self.context, &self.id, attempts)?;
+            self.may_exist.store(false, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -125,35 +150,44 @@ pub struct Trace {
     classes: Vec<EventClass>,
     events: Receiver<Message>,
     worker: Option<thread::JoinHandle<Result<()>>>,
+    cleanup_on_drop: bool,
+    paused: Option<Collection>,
+}
+
+struct Collection {
+    activity: ActivityId,
+    events: Vec<TraceEvent>,
+    end: bool,
+    metrics: bool,
+    request: Option<String>,
 }
 
 impl Trace {
     pub(crate) fn start(
-        route: Arc<dyn Route>,
-        retrier: Arc<Retrier>,
-        context: &Context,
+        registration: Arc<Registration>,
         session: &str,
         classes: &[EventClass],
         catalog: Rowset,
         before_create: impl FnOnce(&str) -> Result<()>,
+        deadline: Option<Instant>,
     ) -> Result<Self> {
-        let id = format!("{PREFIX}{}", ActivityId::new_v4());
+        let context = &registration.context;
+        let attempts = registration.retrier.start(Repeat::IfNotRun).until(deadline);
         let create = metadata::create(
-            &id,
+            &registration.id,
             session,
             context.options.application_name.as_deref(),
             classes,
             catalog,
-            before_create,
+            |id| {
+                attempts.check_cancelled()?;
+                before_create(id)
+            },
         )?;
-        let registration = Arc::new(Registration {
-            id,
-            route,
-            context: context.clone(),
-            deleted: Mutex::new(false),
-            interrupt: Interrupt::default(),
-            retrier,
-        });
+        attempts.check_cancelled()?;
+        let request = context.execute(Session::Stateless, &create);
+        let mut transport = registration.route.open()?;
+        attempts.check_cancelled()?;
         let (tx, events) = mpsc::sync_channel(4096);
         // Arm cleanup before Create: even a lost reply can leave a server object.
         let mut trace = Self {
@@ -161,28 +195,30 @@ impl Trace {
             classes: classes.to_vec(),
             events,
             worker: None,
+            cleanup_on_drop: true,
+            paused: None,
         };
-        command(
-            &*registration.route,
-            context,
-            &create,
-            registration.retrier.start(Repeat::IfNotRun),
-        )?;
+        registration.may_exist.store(true, Ordering::SeqCst);
+        exchange(&mut *transport, &request, attempts)?;
+        drop(transport);
         let selected = classes.to_vec();
         // Return the terminal error through join: sending it on a full channel
         // would block the worker while stop waits for it to exit.
         let worker = thread::Builder::new()
             .name("xmla-subscribe".into())
             .spawn(move || {
-                let result = subscribe(&registration, &selected, &tx);
-                if result.is_err() {
+                let result = subscribe(&registration, &selected, &tx, deadline);
+                if result.is_err() && !registration.interrupt.is_stopped() {
                     // Never run a credential provider on the worker being joined.
-                    let _ = registration.remove(Repeat::Never);
+                    let _ = registration.remove(Repeat::Never, None);
                 }
                 result
             })?;
         trace.worker = Some(worker);
-        match trace.receive(Duration::from_secs(30))? {
+        let wait = deadline.map_or(Duration::from_secs(30), |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        match trace.receive(wait)? {
             Message::Ready => Ok(trace),
             Message::Event(_) => Err(Error::Protocol("event before Subscribe schema".into())),
         }
@@ -203,11 +239,14 @@ impl Trace {
     }
 
     fn receive(&mut self, timeout: Duration) -> Result<Message> {
+        self.poll(timeout)?
+            .ok_or(Error::IncompleteTrace("timed out waiting for an event"))
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Result<Option<Message>> {
         match self.events.recv_timeout(timeout) {
-            Ok(message) => Ok(message),
-            Err(RecvTimeoutError::Timeout) => {
-                Err(Error::IncompleteTrace("timed out waiting for an event"))
-            }
+            Ok(message) => Ok(Some(message)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
             Err(RecvTimeoutError::Disconnected) => {
                 self.join()?;
                 Err(Error::IncompleteTrace("subscription ended"))
@@ -219,6 +258,9 @@ impl Trace {
     /// not evidence that a query did no work. Do not combine with `query_events`
     /// for the same query: both consume events.
     pub fn recv_timeout(&mut self, timeout: Duration) -> Result<TraceEvent> {
+        if self.paused.is_some() {
+            return Err(Error::InvalidInput("resume the paused query first".into()));
+        }
         match self.receive(timeout)? {
             Message::Event(event) => Ok(event),
             Message::Ready => Err(Error::IncompleteTrace("second Subscribe schema")),
@@ -236,22 +278,78 @@ impl Trace {
         activity: ActivityId,
         timeout: Duration,
     ) -> Result<Vec<TraceEvent>> {
+        let start = Instant::now();
+        self.collect_query(activity, || timeout.checked_sub(start.elapsed()), None)?
+            .ok_or(Error::IncompleteTrace("query deadline elapsed"))
+    }
+
+    /// Like [`Self::query_events`], but returns `Ok(None)` when the absolute
+    /// deadline passes or `cancelled()` returns true. No query or subscription
+    /// is cancelled. Resume with the same activity ID and a fresh deadline.
+    /// Once collection has begun, another ID or a raw read is rejected until
+    /// the query is complete. A racing complete result may win.
+    ///
+    /// The predicate should be quick and nonblocking. It is checked between
+    /// events and every 10 ms while idle. The subscription keeps buffering
+    /// while paused; resume promptly to avoid overflow.
+    pub fn query_events_until(
+        &mut self,
+        activity: ActivityId,
+        deadline: Instant,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<Vec<TraceEvent>>> {
+        self.collect_query(
+            activity,
+            || deadline.checked_duration_since(Instant::now()),
+            Some(&mut cancelled),
+        )
+    }
+
+    fn collect_query(
+        &mut self,
+        activity: ActivityId,
+        remaining: impl Fn() -> Option<Duration>,
+        mut cancelled: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<Option<Vec<TraceEvent>>> {
         use EventClass::*;
         if !self.classes.contains(&QueryBegin) || !self.classes.contains(&QueryEnd) {
             return Err(Error::InvalidInput(
                 "query_events requires QueryBegin and QueryEnd".into(),
             ));
         }
-        let start = Instant::now();
-        let mut events = Vec::new();
-        let mut end = false;
-        let mut metrics = !self.classes.contains(&ExecutionMetrics);
-        let mut request: Option<String> = None;
-        while !end || !metrics {
-            let remaining = timeout
-                .checked_sub(start.elapsed())
-                .ok_or(Error::IncompleteTrace("query deadline elapsed"))?;
-            let event = self.recv_timeout(remaining)?;
+        if self.paused.as_ref().is_some_and(|p| p.activity != activity) {
+            return Err(Error::InvalidInput("resume the paused query first".into()));
+        }
+        let mut pending = self.paused.take().unwrap_or_else(|| Collection {
+            activity,
+            events: Vec::new(),
+            end: false,
+            metrics: !self.classes.contains(&ExecutionMetrics),
+            request: None,
+        });
+        while !pending.end || !pending.metrics {
+            let stop = cancelled.as_mut().is_some_and(|check| check());
+            let Some(wait) = remaining().filter(|d| !stop && !d.is_zero()) else {
+                if cancelled.is_some() && !pending.events.is_empty() {
+                    self.paused = Some(pending);
+                }
+                return Ok(None);
+            };
+            let wait = if cancelled.is_some() {
+                wait.min(Duration::from_millis(10))
+            } else {
+                wait
+            };
+            let event = match self.poll(wait)? {
+                None if cancelled.is_none() => {
+                    return Err(Error::IncompleteTrace("timed out waiting for an event"));
+                }
+                None => continue,
+                Some(Message::Event(event)) => event,
+                Some(Message::Ready) => {
+                    return Err(Error::IncompleteTrace("second Subscribe schema"));
+                }
+            };
             let activity_id = event
                 .activity_id()
                 .and_then(|s| ActivityId::parse_str(s).ok());
@@ -259,14 +357,15 @@ impl Trace {
             // Desktop's Discover metrics can arrive after the next QueryBegin.
             if event.class == ExecutionMetrics
                 && activity_id.is_some_and(|other| other != activity)
-                && request
+                && pending
+                    .request
                     .as_ref()
                     .is_none_or(|expected| id.is_some_and(|id| !id.eq_ignore_ascii_case(expected)))
             {
                 continue;
             }
             let id = id.ok_or(Error::IncompleteTrace("missing RequestID"))?;
-            if let Some(expected) = &request {
+            if let Some(expected) = &pending.request {
                 if !id.eq_ignore_ascii_case(expected) || event.class == QueryBegin {
                     return Err(Error::IncompleteTrace("mixed requests"));
                 }
@@ -274,7 +373,7 @@ impl Trace {
                 if event.class != QueryBegin {
                     return Err(Error::IncompleteTrace("missing QueryBegin"));
                 }
-                request = Some(id.to_owned());
+                pending.request = Some(id.to_owned());
             }
             if matches!(event.class, QueryBegin | QueryEnd | ExecutionMetrics)
                 && activity_id != Some(activity)
@@ -282,38 +381,45 @@ impl Trace {
                 return Err(Error::IncompleteTrace("wrong query activity"));
             }
             match event.class {
-                QueryEnd if end => return Err(Error::IncompleteTrace("duplicate QueryEnd")),
-                ExecutionMetrics if metrics => {
+                QueryEnd if pending.end => {
+                    return Err(Error::IncompleteTrace("duplicate QueryEnd"));
+                }
+                ExecutionMetrics if pending.metrics => {
                     return Err(Error::IncompleteTrace("duplicate ExecutionMetrics"));
                 }
-                QueryEnd => end = true,
-                ExecutionMetrics => metrics = true,
+                QueryEnd => pending.end = true,
+                ExecutionMetrics => pending.metrics = true,
                 _ => {}
             }
-            events.push(event);
+            pending.events.push(event);
         }
         for (begin, end) in [
             (VertiPaqSeQueryBegin, VertiPaqSeQueryEnd),
             (DirectQueryBegin, DirectQueryEnd),
         ] {
             if self.classes.contains(&begin) && self.classes.contains(&end) {
-                check_pairs(&events, begin, end)?;
+                check_pairs(&pending.events, begin, end)?;
             }
         }
-        Ok(events)
+        Ok(Some(pending.events))
     }
 
     /// Interrupts the subscription, joins the worker and deletes the server trace. This does not
     /// cancel a running query or certify that all its events were received.
     pub fn stop(self) -> Result<()> {
-        self.registration.remove(Repeat::IfNotRun)
+        self.registration.remove(Repeat::IfNotRun, None)
     }
 }
 
 impl Drop for Trace {
     fn drop(&mut self) {
-        let _ = self.registration.remove(Repeat::Never);
-        let _ = self.join();
+        if self.cleanup_on_drop {
+            let _ = self.registration.remove(Repeat::Never, None);
+            let _ = self.join();
+        } else {
+            // If spawning the stop worker failed, don't leave Subscribe running.
+            self.registration.interrupt.stop();
+        }
     }
 }
 
@@ -344,6 +450,7 @@ fn subscribe(
     registration: &Registration,
     classes: &[EventClass],
     tx: &SyncSender<Message>,
+    deadline: Option<Instant>,
 ) -> Result<()> {
     let mut context = registration.context.clone();
     context.options.timeout = LIFETIME;
@@ -352,7 +459,8 @@ fn subscribe(
         registration.id
     );
     let request = context.execute(Session::Stateless, &xml);
-    let attempts = registration.retrier.start(Repeat::IfNotRun);
+    let attempts = registration.retrier.start(Repeat::IfNotRun).until(deadline);
+    attempts.check_cancelled()?;
     let mut transport = registration
         .route
         .open_subscription(context.options.network_timeout(), &registration.interrupt)?;

@@ -3,7 +3,7 @@
 use crate::{ConnectOptions, Error, Result};
 use std::{
     sync::{Arc, Condvar, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A network that keeps failing is not worth the whole retry time.
@@ -88,6 +88,7 @@ impl Retrier {
     pub(crate) fn start(&self, repeat: Repeat) -> Attempts<'_> {
         Attempts {
             retrier: self,
+            deadline: None,
             repeat,
             cancels: self.cancels(),
             retries: 0,
@@ -121,6 +122,7 @@ impl Retrier {
 /// The attempts at one request.
 pub(crate) struct Attempts<'a> {
     retrier: &'a Retrier,
+    deadline: Option<Instant>,
     repeat: Repeat,
     cancels: u64,
     retries: u32,
@@ -128,10 +130,16 @@ pub(crate) struct Attempts<'a> {
 }
 
 impl Attempts<'_> {
+    pub(crate) fn until(mut self, deadline: Option<Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+
     /// New backoff sequence, same cancellation snapshot and remaining wait budget.
     pub(crate) fn nested(&self, repeat: Repeat) -> Attempts<'_> {
         Attempts {
             retrier: self.retrier,
+            deadline: self.deadline,
             repeat,
             cancels: self.cancels,
             retries: 0,
@@ -195,10 +203,13 @@ impl Attempts<'_> {
         self.retrier.report(&retry);
         let cancels = self.retrier.cancels.lock();
         let cancels = cancels.unwrap_or_else(PoisonError::into_inner);
+        let wait_for = self.deadline.map_or(delay, |at| {
+            delay.min(at.saturating_duration_since(Instant::now()))
+        });
         let wait = self
             .retrier
             .cancelled
-            .wait_timeout_while(cancels, delay, |now| *now == self.cancels);
+            .wait_timeout_while(cancels, wait_for, |now| *now == self.cancels);
         drop(wait);
         if self.is_cancelled() {
             return Err(retry.cause);
@@ -209,6 +220,7 @@ impl Attempts<'_> {
     /// Whether anything was cancelled since the request started.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.retrier.cancels() != self.cancels
+            || self.deadline.is_some_and(|at| Instant::now() >= at)
     }
 
     pub(crate) fn check_cancelled(&self) -> Result<()> {

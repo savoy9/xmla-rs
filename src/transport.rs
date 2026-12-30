@@ -94,6 +94,10 @@ enum InterruptState {
 }
 
 impl Interrupt {
+    pub(crate) fn is_stopped(&self) -> bool {
+        matches!(*self.0.lock().unwrap(), InterruptState::Stopped)
+    }
+
     pub(crate) fn register(&self, stop: impl FnOnce() + Send + 'static) -> Result<()> {
         let mut state = self.0.lock().unwrap();
         if matches!(*state, InterruptState::Stopped) {
