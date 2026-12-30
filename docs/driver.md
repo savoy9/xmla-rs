@@ -252,9 +252,11 @@ Trace deadlines don't cancel a query. For a query timer get `canceller()`
 before starting and use `cancel_activity(activity)` with a **fresh ID per
 query**. Power BI's Cancel targets the session. The driver skips a stale
 ID, and the next request waits for queued cancels. A cancel before dispatch
-is a no-op, so check the budget before starting too. If the driver can't
-confirm delivery it rejects further session requests with `ConnectionAborted`;
-reconnect. Otherwise drop the stream and reuse the session unless
+is a no-op, so check the budget before starting too. Until the stream opens,
+Cancel may arrive before the query. The driver reports `ConnectionAborted`
+even if that Cancel was acknowledged. After this race or a lost Cancel reply,
+drop the stream, call `close()` and reconnect: other session requests are
+rejected. Otherwise drop the stream and reuse the session unless
 `is_session_lost()` reports otherwise. With plain `cancel()`, disarm and
 join the timer before reuse: it targets whatever is running when called.
 

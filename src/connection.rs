@@ -176,6 +176,9 @@ impl Connection {
             &request,
             attempts,
         )?;
+        if activity.is_some() {
+            self.canceller.dispatch.lock().activity = None;
+        }
         Ok(QueryResult {
             rowsets: reply.rowsets,
             warnings: reply.warnings,
@@ -214,11 +217,15 @@ impl Connection {
         activity: Option<ActivityId>,
     ) -> Result<ResultStream<'_>> {
         let attempts = self.canceller.start(repeat, activity)?;
-        stream(
+        let rows = stream(
             ready(&mut self.transport, &self.canceller)?,
             &request,
             attempts,
-        )
+        )?;
+        if activity.is_some() {
+            self.canceller.dispatch.lock().reply_started = true;
+        }
+        Ok(rows)
     }
 
     /// Like [`query`](Self::query), but returns Apache Arrow record batches instead of rows.
@@ -531,12 +538,12 @@ impl Connection {
         self.canceller.clone()
     }
 
-    /// Ends the session.
+    /// Ends the session. Still available after an uncertain activity cancel.
     pub fn close(mut self) -> Result<()> {
         let request = self
             .context
             .statement(Session::End(&self.canceller.session), "");
-        let attempts = self.canceller.start(Repeat::Never, None)?;
+        let attempts = self.canceller.end_session();
         let transport = ready(&mut self.transport, &self.canceller)?;
         match exchange(transport, &request, attempts) {
             // This is also how the engine confirms that the session ended.
@@ -598,14 +605,27 @@ struct Dispatch {
 struct DispatchState {
     pending: usize,
     activity: Option<ActivityId>,
+    reply_started: bool,
     uncertain_cancel: bool,
+}
+
+impl Dispatch {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DispatchState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait_for_cancels(&self) -> std::sync::MutexGuard<'_, DispatchState> {
+        self.idle
+            .wait_while(self.lock(), |state| state.pending != 0)
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct PendingCancel<'a>(&'a Dispatch);
 
 impl Drop for PendingCancel<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.0.lock();
         state.pending -= 1;
         if state.pending == 0 {
             self.0.idle.notify_all();
@@ -622,16 +642,11 @@ impl Canceller {
         retrier: &Retrier,
         deadline: Instant,
     ) -> Result<Rowset> {
-        let pending = self
-            .dispatch
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let (pending, _) = self
             .dispatch
             .idle
             .wait_timeout_while(
-                pending,
+                self.dispatch.lock(),
                 deadline.saturating_duration_since(Instant::now()),
                 |state| state.pending != 0,
             )
@@ -647,16 +662,7 @@ impl Canceller {
     fn start(&self, repeat: Repeat, activity: Option<ActivityId>) -> Result<Attempts<'_>> {
         // Snapshot the generation only after any session-wide Cancel finishes.
         // Release before I/O so the new request itself remains cancellable.
-        let pending = self
-            .dispatch
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut state = self
-            .dispatch
-            .idle
-            .wait_while(pending, |state| state.pending != 0)
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.dispatch.wait_for_cancels();
         if state.uncertain_cancel {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
@@ -665,7 +671,14 @@ impl Canceller {
             .into());
         }
         state.activity = activity;
+        state.reply_started = false;
         Ok(self.retrier.start(repeat))
+    }
+
+    fn end_session(&self) -> Attempts<'_> {
+        let mut state = self.dispatch.wait_for_cancels();
+        state.activity = None;
+        self.retrier.start(Repeat::Never)
     }
 
     /// Asks the engine to stop what the connection is running, over a separate connection.
@@ -686,22 +699,24 @@ impl Canceller {
     /// Sends a session Cancel only if the last request dispatched on this
     /// connection has this activity ID. Use a fresh ID per query. A call
     /// before dispatch or after a different request starts is a no-op.
-    /// If delivery cannot be confirmed, subsequent session requests return
-    /// [`Error::Io`] with [`std::io::ErrorKind::ConnectionAborted`]. Reconnect.
+    /// Before the stream opens, Cancel may reach the engine first. In that
+    /// case even an acknowledged Cancel returns [`Error::Io`] with
+    /// [`std::io::ErrorKind::ConnectionAborted`]. This includes cancellation
+    /// during a buffered query. After this race or a lost Cancel reply, only
+    /// [`Connection::close`] can use the session. Reconnect to run more queries.
     pub fn cancel_activity(&self, activity: ActivityId) -> Result<()> {
         self.cancel_if(Some(activity))
     }
 
     fn cancel_if(&self, activity: Option<ActivityId>) -> Result<()> {
         // Count queued cancels too: a mutex alone can admit a query between two of them.
-        let mut state = self
-            .dispatch
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.dispatch.lock();
         if activity.is_some() && activity != state.activity {
             return Ok(());
         }
+        // Cancel uses a different connection. Until a reply arrives we can't
+        // prove the engine saw the tagged request before it saw Cancel.
+        let may_overtake = activity.is_some() && !state.reply_started;
         state.pending += 1;
         drop(state);
         let _pending = PendingCancel(&self.dispatch);
@@ -714,14 +729,18 @@ impl Canceller {
         let mut transport = self.route.open()?;
         let request = self.context.cancel(&self.session);
         let result = exchange(&mut *transport, &request, self.retrier.start(Repeat::Never));
-        if activity.is_some() && result.is_err() {
-            self.dispatch
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .uncertain_cancel = true;
+        if may_overtake || (activity.is_some() && result.is_err()) {
+            self.dispatch.lock().uncertain_cancel = true;
         }
-        result.map(|_| ())
+        result?;
+        if may_overtake {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "Cancel may have preceded the tagged request; close this session",
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -869,7 +888,7 @@ mod tests {
             });
             let early = rx.recv_timeout(Duration::from_millis(150));
             s.spawn(|| cancel.cancel().unwrap());
-            while cancel.dispatch.state.lock().unwrap().pending != 2 {
+            while cancel.dispatch.lock().pending != 2 {
                 thread::yield_now();
             }
             route.resume.wait();
@@ -921,6 +940,36 @@ mod tests {
     }
 
     #[test]
+    fn cancel_between_the_send_check_and_delivery_is_uncertain() {
+        struct Overtaken(Canceller, ActivityId, Once);
+        impl Transport for Overtaken {
+            fn send(&mut self, request: &Request) -> Result<()> {
+                // The default send_with has just passed check_cancelled().
+                assert!(matches!(self.0.cancel_activity(self.1), Err(Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::ConnectionAborted));
+                self.2.send(request)
+            }
+
+            fn reply(&mut self) -> Result<crate::transport::Body<'_>> {
+                self.2.reply()
+            }
+        }
+        let options = ConnectOptions::default();
+        let mut connection = Connection::open(
+            Arc::new(Counted::default()),
+            None,
+            &options,
+            Retrier::new(&options),
+        )
+        .unwrap();
+        let id = ActivityId::new_v4();
+        connection.transport = Box::new(Overtaken(connection.canceller(), id, Once { reply: b"" }));
+        drop(connection.query_stream_with_activity("q", id).unwrap());
+        assert!(matches!(connection.query("next"), Err(Error::Io(e))
+            if e.kind() == std::io::ErrorKind::ConnectionAborted));
+    }
+
+    #[test]
     fn a_lost_activity_cancel_reply_prevents_session_reuse() {
         struct Lost;
         impl Route for Lost {
@@ -946,8 +995,8 @@ mod tests {
             Retrier::new(&options),
         )
         .unwrap();
-        connection.canceller.route = Arc::new(Lost);
-        let cancel = connection.canceller();
+        let mut cancel = connection.canceller();
+        cancel.route = Arc::new(Lost);
         let id = ActivityId::new_v4();
         let stream = connection.query_stream_with_activity("q", id).unwrap();
         assert!(cancel.cancel_activity(id).is_err());
@@ -955,6 +1004,7 @@ mod tests {
         assert!(
             matches!(connection.query("next"), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted)
         );
+        connection.close().unwrap();
     }
 
     #[test]

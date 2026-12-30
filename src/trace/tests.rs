@@ -242,11 +242,13 @@ fn late_discovery_or_id_save_cannot_create_a_trace() {
             ..Default::default()
         };
         let release = recording.release.clone();
+        let invoked = Arc::new(AtomicBool::new(false));
+        let called = invoked.clone();
         let result = recording.connect().start_trace_with_id_until(
             &[QueryBegin],
             Instant::now() + Duration::from_millis(150),
             move |_| {
-                assert!(block.is_none());
+                called.store(true, Ordering::SeqCst);
                 let (_released, wait) = release
                     .1
                     .wait_timeout_while(release.0.lock().unwrap(), Duration::from_secs(5), |v| !*v)
@@ -260,6 +262,7 @@ fn late_discovery_or_id_save_cannot_create_a_trace() {
             Err(Error::TraceDeadline { trace_id: None })
         ));
         recording.release_and_wait();
+        assert_eq!(invoked.load(Ordering::SeqCst), block.is_none());
         assert_eq!(recording.commands.lock().unwrap().len(), 2);
     }
 }
