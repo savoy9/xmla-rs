@@ -19,7 +19,7 @@ use rust_decimal::Decimal;
 use std::{collections::HashSet, io::Read, mem, sync::Arc};
 
 const MAX_ROWS: usize = 4096;
-const MAX_TEXT_BYTES: usize = 16 << 20;
+const MAX_BYTES: usize = 16 << 20;
 const MONEY: DataType = DataType::Decimal128(19, 4);
 const TIME: DataType = DataType::Timestamp(TimeUnit::Millisecond, None);
 
@@ -52,6 +52,7 @@ pub(crate) struct Batches {
     schema: SchemaRef,
     columns: Vec<Buffer>,
     rows: usize,
+    row_bytes: usize,
     text_bytes: usize,
 }
 
@@ -71,6 +72,18 @@ impl Output for Batches {
                 Ok(ArrowField::new(&f.column.name, ty, true))
             })
             .collect::<Result<Vec<_>>>()?;
+        // Allow for validity and offsets, including a dense union's tag,
+        // offset and largest possible child. String data is counted separately.
+        self.row_bytes = columns
+            .iter()
+            .map(|f| match f.data_type() {
+                DataType::Boolean => 2,
+                DataType::Utf8 => 5,
+                DataType::Decimal128(..) => 17,
+                DataType::Union(..) => 5 + 17,
+                _ => 9,
+            })
+            .sum();
         self.columns = columns.iter().map(|f| Buffer::new(f.data_type())).collect();
         self.schema = Arc::new(Schema::new(columns));
         Ok(self.schema.clone())
@@ -107,12 +120,18 @@ impl Batches {
             schema: Arc::new(Schema::empty()),
             columns: Vec::new(),
             rows: 0,
+            row_bytes: 0,
             text_bytes: 0,
         }
     }
 
     pub(crate) fn full(&self) -> bool {
-        self.rows >= MAX_ROWS || self.text_bytes >= MAX_TEXT_BYTES
+        self.rows >= MAX_ROWS
+            || self
+                .rows
+                .saturating_mul(self.row_bytes)
+                .saturating_add(self.text_bytes)
+                >= MAX_BYTES
     }
 
     pub(crate) fn flush(&mut self) -> Result<Option<RecordBatch>> {
@@ -192,8 +211,7 @@ fn text_cell<R: Read>(xml: &mut Xml<R>, start: &BytesStart<'_>, field: &Field) -
         }
         ColumnType::Double => {
             let text = text.trim();
-            let n = text
-                .parse::<f64>()
+            let n = crate::value::parse_double(schema, text)
                 .map_err(|_| protocol("invalid floating-point number"))?;
             if n.is_infinite() && !matches!(text, "INF" | "-INF" | "+INF") {
                 return Err(protocol("floating-point overflow"));

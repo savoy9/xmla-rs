@@ -5,8 +5,9 @@ use crate::{
     Severity, Value,
 };
 use quick_xml::{
-    Reader, Writer, XmlVersion,
+    NsReader, Writer, XmlVersion,
     events::{BytesEnd, BytesStart, Event},
+    name::PrefixDeclaration,
 };
 use std::{
     io::{BufReader, Read},
@@ -69,10 +70,16 @@ pub(crate) struct ReplyReader<R> {
     envelope: Envelope,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum Envelope {
     Expected,
     Open,
+    Header(usize),
+    AfterHeader,
+    Body,
+    Response,
+    AfterResponse,
+    AfterBody,
     Closed,
 }
 
@@ -111,15 +118,26 @@ impl<R: Read> ReplyReader<R> {
             match event {
                 Event::Start(e) => {
                     let name = e.local_name().as_ref().to_owned();
-                    if self.envelope != Envelope::Open {
-                        if self.envelope == Envelope::Expected && name == "Envelope" {
-                            self.envelope = Envelope::Open;
-                            continue;
+                    self.envelope = match (self.envelope, name.as_str()) {
+                        (Envelope::Expected, "Envelope") => Envelope::Open,
+                        (Envelope::Open, "Header") => Envelope::Header(0),
+                        (Envelope::Header(depth), _) => {
+                            if name == "Session" {
+                                self.session_id = attribute(&e, "SessionId")?;
+                            }
+                            Envelope::Header(depth + 1)
                         }
-                        return Err(protocol("the reply is not a SOAP envelope"));
+                        (Envelope::Open | Envelope::AfterHeader, "Body") => Envelope::Body,
+                        (Envelope::Body, "DiscoverResponse" | "ExecuteResponse" | "Fault") => {
+                            Envelope::Response
+                        }
+                        (Envelope::Response, _) => Envelope::Response,
+                        _ => return Err(protocol("unexpected SOAP envelope structure")),
+                    };
+                    if self.envelope != Envelope::Response {
+                        continue;
                     }
                     match name.as_str() {
-                        "Session" => self.session_id = attribute(&e, "SessionId")?,
                         "root" => self.rowset_failed = false,
                         "schema" => {
                             if self.fields.is_some() {
@@ -173,12 +191,32 @@ impl<R: Read> ReplyReader<R> {
                     }
                 }
                 Event::End(e) => match e.local_name().as_ref() {
+                    _ if matches!(self.envelope, Envelope::Header(_)) => {
+                        self.envelope = match self.envelope {
+                            Envelope::Header(0) => Envelope::AfterHeader,
+                            Envelope::Header(n) => Envelope::Header(n - 1),
+                            _ => unreachable!(),
+                        };
+                    }
+                    "ExecuteResponse" | "DiscoverResponse"
+                        if self.envelope == Envelope::Response =>
+                    {
+                        self.envelope = Envelope::AfterResponse;
+                    }
+                    "Body" if self.envelope == Envelope::AfterResponse => {
+                        self.envelope = Envelope::AfterBody
+                    }
+                    "Envelope" if self.envelope == Envelope::AfterBody => {
+                        self.envelope = Envelope::Closed
+                    }
+                    "Body" | "Envelope" => return Err(protocol("missing XMLA response or fault")),
                     "root" if self.fields.take().is_some() => {
                         return Ok(Some(ReplyEvent::RowsetEnd {
                             complete: !self.rowset_failed,
                         }));
                     }
                     "Fault" => {
+                        self.envelope = Envelope::AfterResponse;
                         let fault = self.fault.take().unwrap_or_default();
                         if !fault.has_errors {
                             return Ok(Some(ReplyEvent::Message(ServerMessage {
@@ -190,7 +228,6 @@ impl<R: Read> ReplyReader<R> {
                             })));
                         }
                     }
-                    "Envelope" => self.envelope = Envelope::Closed,
                     _ => {}
                 },
                 Event::Eof => {
@@ -199,8 +236,8 @@ impl<R: Read> ReplyReader<R> {
                             Err(protocol("unclosed rowset"))
                         }
                         Envelope::Closed => Ok(None),
-                        Envelope::Open => Err(protocol("the reply ended early")),
                         Envelope::Expected => Err(protocol("the reply is not a SOAP envelope")),
+                        _ => Err(protocol("the reply ended early")),
                     };
                 }
                 _ => {}
@@ -274,7 +311,7 @@ fn protocol(why: impl Into<String>) -> Error {
 /// The XML tokenizer and its buffer.
 pub(crate) enum Xml<R> {
     Text {
-        reader: Reader<BufReader<R>>,
+        reader: Box<NsReader<BufReader<R>>>,
         buf: Vec<u8>,
     },
     Binary(Box<sx::Reader<R>>),
@@ -282,11 +319,11 @@ pub(crate) enum Xml<R> {
 
 impl<R: Read> Xml<R> {
     fn new(input: R) -> Self {
-        let mut reader = Reader::from_reader(BufReader::with_capacity(1 << 16, input));
+        let mut reader = NsReader::from_reader(BufReader::with_capacity(1 << 16, input));
         // `<a/>` then arrives as a start and an end, like `<a></a>`.
         reader.config_mut().expand_empty_elements = true;
         Self::Text {
-            reader,
+            reader: Box::new(reader),
             buf: Vec::new(),
         }
     }
@@ -350,6 +387,19 @@ impl<R: Read> Xml<R> {
         let mut outer = BytesStart::new(&name);
         for a in start.attributes() {
             outer.push_attribute(a.map_err(|_| protocol("a malformed attribute"))?);
+        }
+        if let Self::Text { reader, .. } = self {
+            for (prefix, uri) in reader.resolver().bindings() {
+                let key = match prefix {
+                    PrefixDeclaration::Default => "xmlns".to_owned(),
+                    PrefixDeclaration::Named(p) => format!("xmlns:{p}"),
+                };
+                if !start.attributes().flatten().any(|a| a.key.as_ref() == key) {
+                    let value = quick_xml::escape::unescape(uri.0)
+                        .map_err(|_| protocol("invalid namespace URI"))?;
+                    outer.push_attribute((key.as_str(), value));
+                }
+            }
         }
         out.write_event(Event::Start(outer))?;
         let mut depth = 0;
@@ -536,10 +586,11 @@ fn read_row<R: Read>(xml: &mut Xml<R>, fields: &[Field]) -> Result<Vec<Value>> {
                     rows: vec![nested],
                 });
             }
-        } else if row[i] == Value::Blank && !nils.contains(&i) {
+        } else if row[i] == Value::Blank && !nils.get(i).copied().unwrap_or(false) {
             row[i] = read_cell(xml, e, field)?;
             if row[i] == Value::Blank {
-                nils.push(i);
+                nils.resize(fields.len(), false);
+                nils[i] = true;
             }
         } else {
             return Err(protocol("a scalar column repeats"));
@@ -573,7 +624,15 @@ fn read_cells<R: Read>(
                 cell(xml, i, &fields[i], &e)?;
             }
             Event::End(_) => return Ok(()),
-            Event::Text(_) if binary => return Err(protocol("a value outside a cell")),
+            Event::Text(t) if binary => {
+                // Binary markup escapes carriage returns for embedded XML.
+                if !t
+                    .split("&#13;")
+                    .all(|s| s.trim_matches([' ', '\t', '\r', '\n']).is_empty())
+                {
+                    return Err(protocol("a value outside a cell"));
+                }
+            }
             Event::Eof => return Err(protocol("the reply ended early")),
             _ => {}
         }
@@ -586,22 +645,31 @@ fn read_cell<R: Read>(xml: &mut Xml<R>, start: &BytesStart<'_>, field: &Field) -
         if reader.is_nil(start)? {
             return Ok(Value::Blank);
         }
-        if field.column.data_type == ColumnType::Xml {
-            if attribute(start, "type")?.is_some() {
-                return Err(protocol("unexpected XML cell type override"));
-            }
+        let own = reader.cell_type(start, field)?;
+        if field.column.data_type == ColumnType::Xml
+            || own
+                .as_deref()
+                .is_some_and(|t| ColumnType::from_schema(t) == ColumnType::Xml)
+        {
             return Ok(Value::Xml(xml.outer_xml(start)?));
         }
-        return reader.cell(start, field);
+        return reader.cell(own, field);
     }
     let column = &field.column;
     if attribute(start, "nil")?.is_some_and(|v| v == "true" || v == "1") {
         xml.text()?;
         return Ok(Value::Blank);
     }
-    let own_type = attribute(start, "type")?.map(|t| ColumnType::from_schema(&t));
+    let own = attribute(start, "type")?;
+    let own_type = own.as_deref().map(ColumnType::from_schema);
     match own_type.as_ref().unwrap_or(&column.data_type) {
         ColumnType::Xml => Ok(Value::Xml(xml.outer_xml(start)?)),
+        ColumnType::Double => {
+            let schema = own.as_deref().or(field.declared.as_deref()).unwrap();
+            crate::value::parse_double(schema, xml.text()?.trim())
+                .map(Value::Double)
+                .map_err(|_| protocol("invalid floating-point number"))
+        }
         scalar => scalar.parse(xml.text()?).ok_or_else(|| {
             protocol(format!(
                 "a value in column {:?} does not fit type {scalar:?}",

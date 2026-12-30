@@ -542,10 +542,15 @@ fn outlives_its_first_token() {
     }
     assert!(asked.load(Ordering::Relaxed) > 2, "no renewal");
     let stale = Connection::service(&workspace, &model, AccessToken::new(first), &options());
-    let Err(e @ Error::Http { .. }) = stale else {
-        panic!("the first token still works")
-    };
-    println!("the first token now gives: {e}");
+    match stale {
+        Err(Error::Http {
+            step: "listing workspaces",
+            status: 403,
+            ..
+        }) => (),
+        Err(e) => panic!("expected a workspace-listing 403, got {e}"),
+        Ok(_) => panic!("the first token still works"),
+    }
     let result = busy.query("EVALUATE {1}").unwrap();
     assert_eq!(result.rowsets[0].rows, one);
     println!("idle session: {:?}", idle.query("EVALUATE {1}").map(|_| ()));
@@ -679,10 +684,13 @@ fn query_parameters(target: Target) -> xmla_rs::Result<()> {
         ),
         ("n", Value::Blank),
         ("e", Value::Text(String::new())),
+        ("largest", Value::Double(f64::MAX)),
+        ("tiny", Value::Double(f64::from_bits(1))),
     ];
     let mut query = Query::new(
         r#"EVALUATE ROW("s",@S,"i",@i,"c",@c,"r",@r,"b",@b,"d",@d,
-            "n",@n,"e",@e,"blank",ISBLANK(@n),"empty",ISBLANK(@e))"#,
+            "n",@n,"e",@e,"largest",@largest,"tiny",@tiny,
+            "blank",ISBLANK(@n),"empty",ISBLANK(@e))"#,
     );
     let mut expected = Vec::new();
     for (name, value) in values {

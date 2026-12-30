@@ -5,7 +5,7 @@ mod resolve;
 
 use crate::{
     AccessToken, ConnectOptions, Connection, Error, Result, Retry, TokenSource,
-    retry::{Repeat, Retrier},
+    retry::{Attempts, Repeat, Retrier},
 };
 use std::{
     fmt,
@@ -85,24 +85,28 @@ impl Resolved {
         tokens: Arc<dyn TokenSource>,
         options: &ConnectOptions,
         retrier: Arc<Retrier>,
+        cached: bool,
     ) -> Result<Connection> {
         let request = self.endpoint.token_request.clone();
-        let renewing = retrier.clone();
         let agent = self.rest_agent.clone();
         let invalid = self.invalid.clone();
-        let renew = move |repeat| {
+        let renew = move |attempts: &Attempts<'_>| {
             invalid.store(true, Ordering::Relaxed);
-            let rest = http::UreqRest::new(&agent, &renewing, repeat);
+            let rest = http::UreqRest::new(&agent, attempts);
             resolve::capacity_token(&rest, &ask(&*tokens)?, &request)
         };
-        let route = http::HttpRoute::new(
+        let route = Arc::new(http::HttpRoute::new(
             self.agent.clone(),
             self.endpoint.clone(),
             self.credential.clone(),
             Box::new(renew),
             retrier.clone(),
-        );
-        Connection::open(Arc::new(route), Some(self.model.clone()), options, retrier)
+        ));
+        route.set_cached_open(cached);
+        let connection =
+            Connection::open(route.clone(), Some(self.model.clone()), options, retrier);
+        route.set_cached_open(false);
+        connection
     }
 }
 
@@ -132,23 +136,32 @@ fn connect_with(
     ) -> Result<(resolve::Endpoint, resolve::Credential)>,
 ) -> Result<Connection> {
     let retrier = Retrier::new(options);
+    let _budget = retrier.share_budget();
     let limit = options.network_timeout();
     let mut token = ask(&*tokens)?;
     let cache = (!options.view_as.enabled()).then_some(&options.last_route);
     if let Some(target) = cache.and_then(|c| c.get(workspace, model, &token, limit)) {
-        let error = match target.open(tokens.clone(), options, retrier.clone()) {
+        let error = match target.open(tokens.clone(), options, retrier.clone(), true) {
             Ok(connection) => return Ok(connection),
             Err(error) => error,
         };
+        // Throttling says nothing about whether the route is still current.
+        if matches!(error, Error::Http { status: 429, .. })
+            || matches!(&error, Error::Server(e) if e.is_throttled())
+        {
+            return Err(error);
+        }
         target.invalid.store(true, Ordering::Relaxed);
-        // Only BeginSession can have run. Rediscover a moved capacity
-        // once, never replay a query or bypass throttling.
+        if options.retry_time.is_zero() {
+            return Err(error);
+        }
+        // Only BeginSession can have run. Rediscover a moved capacity once.
         let may_have_run = match &error {
             Error::Http {
                 status: 307 | 308 | 401 | 403 | 404 | 410,
                 ..
             } => false,
-            Error::Server(e) if e.is_session_lost() && !e.is_throttled() => true,
+            Error::Server(e) if e.is_session_lost() => true,
             _ => return Err(error),
         };
         retrier.report(&Retry {
@@ -160,7 +173,8 @@ fn connect_with(
         token = ask(&*tokens)?;
     }
     let rest_agent = http::agent(limit.min(Duration::from_secs(60)));
-    let rest = http::UreqRest::new(&rest_agent, &retrier, Repeat::Always);
+    let attempts = retrier.start(Repeat::Always);
+    let rest = http::UreqRest::new(&rest_agent, &attempts);
     let (endpoint, credential) = resolve(&rest, workspace, model, &token)?;
     let target = Resolved {
         workspace: workspace.into(),
@@ -174,7 +188,7 @@ fn connect_with(
         found: Instant::now(),
         invalid: Arc::default(),
     };
-    let connection = target.open(tokens, options, retrier)?;
+    let connection = target.open(tokens, options, retrier.clone(), false)?;
     if let Some(cache) = cache
         && target.current()
     {
@@ -184,7 +198,9 @@ fn connect_with(
 }
 
 fn ask(tokens: &dyn TokenSource) -> Result<AccessToken> {
-    tokens.token().map_err(Error::Token)
+    tokens
+        .token()
+        .map_err(|_| Error::Token("token provider failed".into()))
 }
 
 fn workspace_name(address: &str) -> Result<String> {
@@ -227,6 +243,14 @@ fn percent_decode(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_provider_errors_are_not_retained() {
+        let error = ask(&|| Err("sensitive value")).unwrap_err();
+        assert!(matches!(error, Error::Token(_)));
+        let source = std::error::Error::source(&error);
+        assert!(!format!("{error} {error:?} {source:?}").contains("sensitive value"));
+    }
 
     #[test]
     fn workspace_addresses() {

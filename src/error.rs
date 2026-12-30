@@ -7,8 +7,8 @@ use std::{fmt, io, time::Duration};
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Why a call failed. Treat errors as private: they can name workspaces, contain
-/// engine messages or carry completed results. Token source errors pass through
-/// unchanged.
+/// engine messages or carry completed results. The driver withholds token source
+/// error details because they may contain credentials.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {

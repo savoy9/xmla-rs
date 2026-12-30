@@ -1,15 +1,11 @@
-use super::{EventClass, PREFIX};
+use super::{EventClass, LIFETIME, PREFIX};
 use crate::{
     Error, Result, Rowset, Value,
     soap::{ENGINE, escape},
 };
 use chrono::{DateTime, Utc};
 use quick_xml::{Reader, events::Event};
-use std::{
-    collections::BTreeMap,
-    fmt::Write,
-    time::{Duration, SystemTime},
-};
+use std::{collections::BTreeMap, fmt::Write, time::SystemTime};
 use uuid::Uuid;
 
 /// A server trace. Names can identify users or models.
@@ -131,6 +127,7 @@ pub(super) fn create(
     app: Option<&str>,
     classes: &[EventClass],
     catalog: Rowset,
+    before_create: impl FnOnce(&str) -> Result<()>,
 ) -> Result<String> {
     if classes.is_empty() {
         return Err(Error::InvalidInput(
@@ -178,8 +175,9 @@ pub(super) fn create(
             format!("<Or>{filter}{metrics}</Or>")
         };
     }
+    before_create(id)?;
     // MS-SSAS Trace: Audit disallows dropping events under load.
-    let stop = DateTime::<Utc>::from(SystemTime::now() + Duration::from_secs(300));
+    let stop = DateTime::<Utc>::from(SystemTime::now() + LIFETIME);
     Ok(format!(
         "<Create xmlns=\"{ENGINE}\"><ObjectDefinition><Trace><ID>{id}</ID><Name>{id}</Name>\
          <Audit>true</Audit><StopTime>{}</StopTime><Filter>{filter}</Filter>\

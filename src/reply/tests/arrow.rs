@@ -21,6 +21,45 @@ fn stream(xml: &str) -> ArrowStream<'_> {
 }
 
 #[test]
+fn review_float_rounds_declared_and_variant_values() {
+    let result = read(&execute(&root(
+        &[r#"name="f" type="xsd:float""#, r#"name="v""#],
+        r#"<row><f>0.1</f><v xsi:type="xsd:float">0.1</v></row>"#,
+    )))
+    .unwrap();
+    let batch = &result.rowsets[0].batches[0];
+    let expected = f64::from(0.1_f32);
+    assert_eq!(
+        batch.column(0).as_primitive::<Float64Type>().value(0),
+        expected
+    );
+    assert_eq!(
+        batch
+            .column(1)
+            .as_union()
+            .value(0)
+            .as_primitive::<Float64Type>()
+            .value(0),
+        expected
+    );
+}
+
+#[test]
+fn review_wide_blank_rows_flush_without_text() {
+    for ty in [r#" type="long""#, ""] {
+        let columns = (0..1024)
+            .map(|i| format!(r#"name="n{i}"{ty}"#))
+            .collect::<Vec<_>>();
+        let columns = columns.iter().map(String::as_str).collect::<Vec<_>>();
+        let xml = execute(&root(&columns, &"<row/>".repeat(3300)));
+        let result = read(&xml).unwrap();
+        let batches = &result.rowsets[0].batches;
+        assert!(batches.len() > 1);
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 3300);
+    }
+}
+
+#[test]
 fn declared_scalars_keep_extremes_blanks_and_empty_strings() {
     let result = read(&execute(&root(
         &[

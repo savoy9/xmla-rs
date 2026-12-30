@@ -4,7 +4,7 @@ use crate::{
     Encoding, Error, Result, ResultStream, reply::Reply, retry::Attempts, soap::Request,
     xpress::XpressReader,
 };
-use std::io::Read;
+use std::{io::Read, sync::Mutex, time::Duration};
 
 pub(crate) enum Body<'a> {
     Text(Box<dyn Read + 'a>),
@@ -46,6 +46,16 @@ pub(crate) trait Transport: Send {
     /// Sends a request. If the transport can tell that it was refused, that is an error.
     fn send(&mut self, request: &Request) -> Result<()>;
 
+    /// HTTP may need to renew a credential within this operation.
+    fn send_with(
+        &mut self,
+        request: &Request,
+        _attempts: &Attempts<'_>,
+        _streaming: bool,
+    ) -> Result<()> {
+        self.send(request)
+    }
+
     /// Returns the reply to the request just sent. It is decrypted and decompressed as it is read,
     /// so callers can use rows while later ones are still on their way.
     fn reply(&mut self) -> Result<Body<'_>>;
@@ -60,6 +70,44 @@ pub(crate) trait Transport: Send {
 /// connection while the first is busy.
 pub(crate) trait Route: Send + Sync {
     fn open(&self) -> Result<Box<dyn Transport>>;
+
+    /// Opens a dedicated Subscribe connection, interruptible even during startup.
+    fn open_subscription(
+        &self,
+        _timeout: Duration,
+        _interrupt: &Interrupt,
+    ) -> Result<Box<dyn Transport>> {
+        Err(Error::Protocol("route cannot subscribe".into()))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Interrupt(Mutex<InterruptState>);
+
+#[derive(Default)]
+enum InterruptState {
+    #[default]
+    Starting,
+    Ready(Box<dyn FnOnce() + Send>),
+    Stopped,
+}
+
+impl Interrupt {
+    pub(crate) fn register(&self, stop: impl FnOnce() + Send + 'static) -> Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if matches!(*state, InterruptState::Stopped) {
+            return Err(Error::IncompleteTrace("subscription stopped"));
+        }
+        *state = InterruptState::Ready(Box::new(stop));
+        Ok(())
+    }
+
+    pub(crate) fn stop(&self) {
+        let state = std::mem::replace(&mut *self.0.lock().unwrap(), InterruptState::Stopped);
+        if let InterruptState::Ready(stop) = state {
+            stop();
+        }
+    }
 }
 
 /// Sends a request, more than once if `attempts` allows it, and reads the whole reply.
@@ -80,7 +128,7 @@ pub(crate) fn exchange_with<T>(
     read: impl Fn(Body<'_>, bool) -> Result<T>,
 ) -> Result<T> {
     loop {
-        let result = transport.send(request);
+        let result = transport.send_with(request, &attempts, false);
         match result.and_then(|()| read(transport.reply()?, request.redact)) {
             Ok(reply) => return Ok(reply),
             Err(e) => attempts.after(e)?,
@@ -95,7 +143,7 @@ pub(crate) fn stream<'a>(
     request: &Request,
     mut attempts: Attempts<'_>,
 ) -> Result<ResultStream<'a>> {
-    while let Err(e) = transport.send(request) {
+    while let Err(e) = transport.send_with(request, &attempts, true) {
         attempts.after(e)?;
     }
     Ok(ResultStream::new(transport.reply()?, request.redact))

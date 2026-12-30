@@ -44,6 +44,12 @@ impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for Query<'a> {
     }
 }
 
+impl<'a, T: AsRef<str> + ?Sized> From<&'a mut T> for Query<'a> {
+    fn from(text: &'a mut T) -> Self {
+        Self::from(&*text)
+    }
+}
+
 impl<'a> Query<'a> {
     /// The same request as passing the statement alone until you bind a value.
     pub fn new(text: &'a str) -> Self {
