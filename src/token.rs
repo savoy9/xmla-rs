@@ -35,13 +35,13 @@ impl fmt::Debug for AccessToken {
 /// Pass a function or closure returning `Result<AccessToken, E>` for the resource
 /// `https://analysis.windows.net/powerbi/api`. The function must be `Send + Sync`
 /// and own any captured state for the lifetime of the connection. Its errors become
-/// [`Error::Token`](crate::Error::Token), so keep tokens out of error messages.
+/// [`Error::Token`](crate::Error::Token) without the provider's original message.
 /// A single [`AccessToken`] also works, but cannot renew itself.
 pub trait TokenSource: Send + Sync {
     /// Returns a token that is valid now. It may return the same one as before.
     ///
     /// The driver calls this when it connects and then about once per token lifetime, from
-    /// whichever thread is using the connection or cancelling.
+    /// whichever thread is using the connection. Cancellation uses the cached credential.
     fn token(&self) -> Result<AccessToken, Box<dyn StdError + Send + Sync>>;
 }
 

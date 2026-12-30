@@ -35,18 +35,54 @@ pub(crate) enum Repeat {
 /// The retry settings of a connection, and the signal that ends its waits.
 pub(crate) struct Retrier {
     options: ConnectOptions,
+    shared: Mutex<Option<Budget>>,
     /// Counts cancels.
     cancels: Mutex<u64>,
     cancelled: Condvar,
+}
+
+type Budget = Arc<Mutex<Duration>>;
+
+pub(crate) struct SharedBudget<'a>(&'a Retrier);
+
+impl SharedBudget<'_> {
+    /// Trace startup shares the call's wait budget, but stopping the subscriber
+    /// must not cancel requests on the query connection.
+    pub(crate) fn independent_retrier(&self) -> Arc<Retrier> {
+        let retrier = Retrier::new(&self.0.options);
+        *retrier
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = self
+            .0
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        retrier
+    }
+}
+
+impl Drop for SharedBudget<'_> {
+    fn drop(&mut self) {
+        *self.0.shared.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
 }
 
 impl Retrier {
     pub(crate) fn new(options: &ConnectOptions) -> Arc<Self> {
         Arc::new(Self {
             options: options.clone(),
+            shared: Mutex::default(),
             cancels: Mutex::default(),
             cancelled: Condvar::new(),
         })
+    }
+
+    /// One public call can contain several exchanges, e.g. discovery and BeginSession.
+    pub(crate) fn share_budget(&self) -> SharedBudget<'_> {
+        *self.shared.lock().unwrap_or_else(PoisonError::into_inner) = Some(Budget::default());
+        SharedBudget(self)
     }
 
     pub(crate) fn start(&self, repeat: Repeat) -> Attempts<'_> {
@@ -55,7 +91,12 @@ impl Retrier {
             repeat,
             cancels: self.cancels(),
             retries: 0,
-            waited: Duration::ZERO,
+            waited: self
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+                .unwrap_or_default(),
         }
     }
 
@@ -83,10 +124,29 @@ pub(crate) struct Attempts<'a> {
     repeat: Repeat,
     cancels: u64,
     retries: u32,
-    waited: Duration,
+    waited: Budget,
 }
 
 impl Attempts<'_> {
+    /// New backoff sequence, same cancellation snapshot and remaining wait budget.
+    pub(crate) fn nested(&self, repeat: Repeat) -> Attempts<'_> {
+        Attempts {
+            retrier: self.retrier,
+            repeat,
+            cancels: self.cancels,
+            retries: 0,
+            waited: self.waited.clone(),
+        }
+    }
+
+    pub(crate) fn repeat(&self) -> Repeat {
+        self.repeat
+    }
+
+    pub(crate) fn report(&self, retry: &Retry) {
+        self.retrier.report(retry);
+    }
+
     /// Waits until the request should be sent again, or returns the error if it should not.
     pub(crate) fn after(&mut self, cause: Error) -> Result<()> {
         let (may_have_run, asked, limit) = match &cause {
@@ -116,12 +176,17 @@ impl Attempts<'_> {
         };
         let backoff = Duration::from_secs(1 << self.retries.min(16));
         let delay = asked.unwrap_or_default().max(backoff);
-        let time_left = self.retrier.options.retry_time.saturating_sub(self.waited);
-        if !is_allowed || self.retries >= limit || delay > time_left || self.is_cancelled() {
+        if !is_allowed || self.retries >= limit || self.is_cancelled() {
             return Err(cause);
         }
+        {
+            let mut waited = self.waited.lock().unwrap_or_else(PoisonError::into_inner);
+            if delay > self.retrier.options.retry_time.saturating_sub(*waited) {
+                return Err(cause);
+            }
+            *waited += delay;
+        }
         self.retries += 1;
-        self.waited += delay;
         let retry = Retry {
             cause,
             delay,
@@ -144,6 +209,17 @@ impl Attempts<'_> {
     /// Whether anything was cancelled since the request started.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.retrier.cancels() != self.cancels
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "request cancelled before sending",
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 

@@ -28,14 +28,15 @@ pub enum ResultEvent {
 /// [`completed`](crate::ServerError::completed) is then empty, because the rows before it were
 /// already handed over.
 ///
-/// You can drop a stream before its end. That closes the network connection, and the next request
-/// opens another one in the same session.
+/// You can drop a stream before its end. On Desktop the unread socket can stay open
+/// until the next request replaces it in the same session or the connection is dropped.
 #[must_use = "rows arrive only as the stream is read"]
 pub struct ResultStream<'a> {
     reader: ReplyReader<Box<dyn Read + 'a>>,
     messages: Vec<ServerMessage>,
     redact: bool,
     is_done: bool,
+    discover_seen: Option<bool>,
 }
 
 impl<'a> ResultStream<'a> {
@@ -48,12 +49,18 @@ impl<'a> ResultStream<'a> {
             messages: Vec::new(),
             redact,
             is_done: false,
+            discover_seen: None,
         }
     }
 
     /// The session the reply belongs to, once that part of it has been read.
     pub(crate) fn session_id(&mut self) -> Option<String> {
         self.reader.session_id.take()
+    }
+
+    pub(crate) fn discover(mut self) -> Self {
+        self.discover_seen = Some(false);
+        self
     }
 
     fn read_event<O: Output>(&mut self, output: &mut O) -> Result<Option<EventFor<O>>> {
@@ -66,10 +73,20 @@ impl<'a> ResultStream<'a> {
                     Some(_) => continue,
                     None => break,
                 }
-            } else if let Some(event) = self.reader.next(output)? {
-                event
             } else {
-                return Ok(None);
+                match (self.reader.next(output)?, &mut self.discover_seen) {
+                    (None, Some(false)) | (Some(ReplyEvent::RowsetStart(_)), Some(true)) => {
+                        return Err(Error::Protocol(
+                            "a Discover reply without exactly one rowset".into(),
+                        ));
+                    }
+                    (Some(event @ ReplyEvent::RowsetStart(_)), Some(seen)) => {
+                        *seen = true;
+                        event
+                    }
+                    (Some(event), _) => event,
+                    (None, _) => return Ok(None),
+                }
             };
             match event {
                 ReplyEvent::RowsetEnd { complete: false } => {

@@ -10,13 +10,19 @@
 //! # fn run(connection: &mut Connection) -> xmla_rs::Result<()> {
 //! let mut trace = connection.start_trace(&[QueryBegin, QueryEnd, DaxQueryPlan])?;
 //! let id = ActivityId::new_v4();
-//! let result = connection.query_with_activity("EVALUATE {1}", id)?;
-//! let events = trace.query_events(id, Duration::from_secs(30))?;
+//! let (result, events) = std::thread::scope(|scope| {
+//!     let collector = scope.spawn(|| trace.query_events(id, Duration::from_secs(300)));
+//!     let result = connection.query_with_activity("EVALUATE {1}", id);
+//!     (result, collector.join().unwrap())
+//! });
 //! trace.stop()?;
+//! let (result, events) = (result?, events?);
 //! # Ok(())
 //! # }
 //! ```
 //!
+//! Collect concurrently so the bounded event buffer drains during execution.
+//! The collection timeout includes the query itself and the last events.
 //! The trace filters by session. When subscribing to ExecutionMetrics it also
 //! accepts the application name, because those events have no SessionID.
 //! Give this connection a unique application name to avoid capturing other sessions.
@@ -42,9 +48,9 @@ pub use uuid::Uuid as ActivityId;
 
 use crate::{
     Error, Result, ResultEvent, Rowset,
-    retry::{Repeat, Retrier},
+    retry::{Attempts, Repeat, Retrier},
     soap::{Context, ENGINE, Session, escape},
-    transport::{Route, exchange, stream},
+    transport::{Interrupt, Route, exchange, stream},
 };
 use std::{
     sync::{
@@ -56,19 +62,20 @@ use std::{
 };
 
 const PREFIX: &str = "xmla-rs-";
+const LIFETIME: Duration = Duration::from_secs(300);
 
-fn command(route: &dyn Route, context: &Context, xml: &str) -> Result<()> {
+fn command(route: &dyn Route, context: &Context, xml: &str, attempts: Attempts<'_>) -> Result<()> {
     let request = context.execute(Session::Stateless, xml);
-    let retrier = Retrier::new(&context.options);
-    exchange(
-        &mut *route.open()?,
-        &request,
-        retrier.start(Repeat::IfNotRun),
-    )?;
+    exchange(&mut *route.open()?, &request, attempts)?;
     Ok(())
 }
 
-pub(crate) fn delete(route: &dyn Route, context: &Context, id: &str) -> Result<()> {
+pub(crate) fn delete(
+    route: &dyn Route,
+    context: &Context,
+    id: &str,
+    attempts: Attempts<'_>,
+) -> Result<()> {
     command(
         route,
         context,
@@ -76,6 +83,7 @@ pub(crate) fn delete(route: &dyn Route, context: &Context, id: &str) -> Result<(
             "<Delete xmlns=\"{ENGINE}\"><Object><TraceID>{}</TraceID></Object></Delete>",
             escape(id)
         ),
+        attempts,
     )
 }
 
@@ -84,16 +92,21 @@ struct Registration {
     route: Arc<dyn Route>,
     context: Context,
     deleted: Mutex<bool>,
+    interrupt: Interrupt,
+    retrier: Arc<Retrier>,
 }
 
 impl Registration {
-    fn remove(&self) -> Result<()> {
+    fn remove(&self, repeat: Repeat) -> Result<()> {
+        self.interrupt.stop();
+        self.retrier.cancel();
         let mut deleted = self
             .deleted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !*deleted {
-            delete(&*self.route, &self.context, &self.id)?;
+            let retrier = Retrier::new(&self.context.options);
+            delete(&*self.route, &self.context, &self.id, retrier.start(repeat))?;
             *deleted = true;
         }
         Ok(())
@@ -110,12 +123,14 @@ enum Message {
 pub struct Trace {
     registration: Arc<Registration>,
     classes: Vec<EventClass>,
-    events: Receiver<Result<Message>>,
+    events: Receiver<Message>,
+    worker: Option<thread::JoinHandle<Result<()>>>,
 }
 
 impl Trace {
     pub(crate) fn start(
         route: Arc<dyn Route>,
+        retrier: Arc<Retrier>,
         context: &Context,
         session: &str,
         classes: &[EventClass],
@@ -129,31 +144,44 @@ impl Trace {
             context.options.application_name.as_deref(),
             classes,
             catalog,
+            before_create,
         )?;
-        before_create(&id)?;
         let registration = Arc::new(Registration {
             id,
             route,
             context: context.clone(),
             deleted: Mutex::new(false),
+            interrupt: Interrupt::default(),
+            retrier,
         });
         let (tx, events) = mpsc::sync_channel(4096);
         // Arm cleanup before Create: even a lost reply can leave a server object.
-        let trace = Self {
+        let mut trace = Self {
             registration: registration.clone(),
             classes: classes.to_vec(),
             events,
+            worker: None,
         };
-        command(&*registration.route, context, &create)?;
+        command(
+            &*registration.route,
+            context,
+            &create,
+            registration.retrier.start(Repeat::IfNotRun),
+        )?;
         let selected = classes.to_vec();
-        thread::Builder::new()
+        // Return the terminal error through join: sending it on a full channel
+        // would block the worker while stop waits for it to exit.
+        let worker = thread::Builder::new()
             .name("xmla-subscribe".into())
             .spawn(move || {
-                if let Err(error) = subscribe(&registration, &selected, &tx) {
-                    let _ = registration.remove();
-                    let _ = tx.send(Err(error));
+                let result = subscribe(&registration, &selected, &tx);
+                if result.is_err() {
+                    // Never run a credential provider on the worker being joined.
+                    let _ = registration.remove(Repeat::Never);
                 }
+                result
             })?;
+        trace.worker = Some(worker);
         match trace.receive(Duration::from_secs(30))? {
             Message::Ready => Ok(trace),
             Message::Event(_) => Err(Error::Protocol("event before Subscribe schema".into())),
@@ -165,11 +193,26 @@ impl Trace {
         &self.registration.id
     }
 
-    fn receive(&self, timeout: Duration) -> Result<Message> {
-        self.events.recv_timeout(timeout).map_err(|e| match e {
-            RecvTimeoutError::Timeout => Error::IncompleteTrace("timed out waiting for an event"),
-            RecvTimeoutError::Disconnected => Error::IncompleteTrace("subscription ended"),
-        })?
+    fn join(&mut self) -> Result<()> {
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| Error::IncompleteTrace("subscription panicked"))??;
+        }
+        Ok(())
+    }
+
+    fn receive(&mut self, timeout: Duration) -> Result<Message> {
+        match self.events.recv_timeout(timeout) {
+            Ok(message) => Ok(message),
+            Err(RecvTimeoutError::Timeout) => {
+                Err(Error::IncompleteTrace("timed out waiting for an event"))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.join()?;
+                Err(Error::IncompleteTrace("subscription ended"))
+            }
+        }
     }
 
     /// Receives one raw event. An error, including timeout or unexpected EOF, is
@@ -183,8 +226,9 @@ impl Trace {
     }
 
     /// Collects one query at a time, in issue order. Requires QueryBegin and QueryEnd.
-    /// Waits for ExecutionMetrics too if requested. Rejects a missing boundary,
-    /// unrelated request, or unpaired storage events when both halves were requested.
+    /// Waits for ExecutionMetrics too if requested, skipping unrelated metrics.
+    /// Rejects missing boundaries, mixed requests and unpaired storage events
+    /// when both halves were requested.
     /// Discard the run on **any** error. The engine gives no sequence number;
     /// this cannot prove a whole pair or optional event was emitted.
     pub fn query_events(
@@ -211,17 +255,17 @@ impl Trace {
             let activity_id = event
                 .activity_id()
                 .and_then(|s| ActivityId::parse_str(s).ok());
-            // Desktop also sends ExecutionMetrics for Discover calls between queries.
-            if request.is_none()
-                && event.class == ExecutionMetrics
+            let id = event.request_id().filter(|id| !id.is_empty());
+            // Desktop's Discover metrics can arrive after the next QueryBegin.
+            if event.class == ExecutionMetrics
                 && activity_id.is_some_and(|other| other != activity)
+                && request
+                    .as_ref()
+                    .is_none_or(|expected| id.is_some_and(|id| !id.eq_ignore_ascii_case(expected)))
             {
                 continue;
             }
-            let id = event
-                .request_id()
-                .filter(|id| !id.is_empty())
-                .ok_or(Error::IncompleteTrace("missing RequestID"))?;
+            let id = id.ok_or(Error::IncompleteTrace("missing RequestID"))?;
             if let Some(expected) = &request {
                 if !id.eq_ignore_ascii_case(expected) || event.class == QueryBegin {
                     return Err(Error::IncompleteTrace("mixed requests"));
@@ -259,16 +303,17 @@ impl Trace {
         Ok(events)
     }
 
-    /// Cancels the subscription by deleting the server trace. This does not
+    /// Interrupts the subscription, joins the worker and deletes the server trace. This does not
     /// cancel a running query or certify that all its events were received.
     pub fn stop(self) -> Result<()> {
-        self.registration.remove()
+        self.registration.remove(Repeat::IfNotRun)
     }
 }
 
 impl Drop for Trace {
     fn drop(&mut self) {
-        let _ = self.registration.remove();
+        let _ = self.registration.remove(Repeat::Never);
+        let _ = self.join();
     }
 }
 
@@ -278,7 +323,9 @@ fn check_pairs(events: &[TraceEvent], begin: EventClass, end: EventClass) -> Res
         let id = event
             .activity_id()
             .ok_or(Error::IncompleteTrace("missing storage activity"))?;
-        let count = open.entry((id, event.subclass())).or_insert(0);
+        let count = open
+            .entry((id.to_ascii_lowercase(), event.subclass()))
+            .or_insert(0);
         if event.class == begin {
             *count += 1;
         } else if *count > 0 {
@@ -296,17 +343,20 @@ fn check_pairs(events: &[TraceEvent], begin: EventClass, end: EventClass) -> Res
 fn subscribe(
     registration: &Registration,
     classes: &[EventClass],
-    tx: &SyncSender<Result<Message>>,
+    tx: &SyncSender<Message>,
 ) -> Result<()> {
-    let context = &registration.context;
+    let mut context = registration.context.clone();
+    context.options.timeout = LIFETIME;
     let xml = format!(
         "<Subscribe xmlns=\"{ENGINE}\"><Object><TraceID>{}</TraceID></Object></Subscribe>",
         registration.id
     );
     let request = context.execute(Session::Stateless, &xml);
-    let mut transport = registration.route.open()?;
-    let retrier = Retrier::new(&context.options);
-    let reply = stream(&mut *transport, &request, retrier.start(Repeat::IfNotRun))?;
+    let attempts = registration.retrier.start(Repeat::IfNotRun);
+    let mut transport = registration
+        .route
+        .open_subscription(context.options.network_timeout(), &registration.interrupt)?;
+    let reply = stream(&mut *transport, &request, attempts)?;
     let mut columns = Vec::new();
     for item in reply {
         let message = match item? {
@@ -318,7 +368,7 @@ fn subscribe(
             ResultEvent::Warning(_) => return Err(Error::IncompleteTrace("engine warning")),
             ResultEvent::RowsetEnd => break,
         };
-        match tx.try_send(Ok(message)) {
+        match tx.try_send(message) {
             Ok(()) => {}
             Err(mpsc::TrySendError::Full(_)) => {
                 return Err(Error::IncompleteTrace("event buffer overflow"));

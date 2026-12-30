@@ -6,6 +6,14 @@ use chrono::NaiveDateTime;
 use rust_decimal::Decimal;
 use std::str::FromStr;
 
+pub(crate) fn parse_double(schema: &str, text: &str) -> Result<f64, std::num::ParseFloatError> {
+    if schema.rsplit(':').next() == Some("float") {
+        text.parse::<f32>().map(f64::from)
+    } else {
+        text.parse()
+    }
+}
+
 /// Power BI currency is a signed 64-bit count of ten-thousandths.
 pub(crate) fn currency(n: Decimal) -> Option<Decimal> {
     let mut scaled = n;

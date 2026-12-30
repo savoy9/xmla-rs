@@ -68,10 +68,28 @@ pub(super) fn resolve(
     let step = "listing workspaces";
     let list = call(rest, step, WORKSPACES, Some(&bearer), None)?;
     let list = list.as_array().ok_or_else(|| missing(step, "list"))?;
-    let found = list
-        .iter()
-        .find(|w| w["name"].as_str().is_some_and(|n| same_name(n, workspace)))
+    // Power BI disambiguates duplicate names with "Name - <object GUID>".
+    let (name, id) = match workspace.rsplit_once(" - ") {
+        Some((name, id)) if id.len() == 36 && uuid::Uuid::try_parse(id).is_ok() => (name, Some(id)),
+        _ => (workspace, None),
+    };
+    let mut matches = list.iter().filter(|w| {
+        text(w, "name").is_some_and(|n| {
+            same_name(n, workspace)
+                || (same_name(n, name)
+                    && id.is_some_and(|id| {
+                        text(w, "id").is_some_and(|s| s.eq_ignore_ascii_case(id))
+                    }))
+        })
+    });
+    let found = matches
+        .next()
         .ok_or_else(|| Error::WorkspaceNotFound(workspace.to_owned()))?;
+    if matches.next().is_some() {
+        return Err(Error::InvalidInput(
+            "ambiguous workspace name; append \" - <workspace object ID>\" to the address".into(),
+        ));
+    }
     let no_capacity = || Error::NoCapacity(workspace.to_owned());
     let capacity = text(found, "capacityObjectId").ok_or_else(no_capacity)?;
     let capacity_uri = text(found, "capacityUri").ok_or_else(no_capacity)?;
@@ -254,6 +272,48 @@ mod tests {
 
     fn cluster(fqdn: &str) -> RestReply {
         ok(json!({ "clusterFQDN": fqdn, "coreServerName": "core1" }))
+    }
+
+    #[test]
+    fn duplicate_workspace_names_require_the_object_id() {
+        let id = "aaaaaaaa-0000-0000-0000-000000000002";
+        let list = || {
+            ok(json!([
+                {"name":"Sales Team", "id":"aaaaaaaa-0000-0000-0000-000000000001"},
+                {"name":"sales team", "id":id, "capacityObjectId":"c",
+                 "capacityUri":"pbidedicated://region.pbidedicated.windows.net/server"}
+            ]))
+        };
+        let ambiguous = Script::new(vec![list()]);
+        assert!(matches!(ambiguous.resolve(), Err(Error::InvalidInput(_))));
+        let script = Script::new(vec![
+            list(),
+            ok(json!({"Token":"t"})),
+            cluster("node.pbidedicated.windows.net"),
+        ]);
+        let token = AccessToken::new("user");
+        let address = format!("Sales Team - {}", id.to_uppercase());
+        let (endpoint, _) = resolve(&script, &address, "Model", &token).unwrap();
+        assert_eq!(endpoint.token_request["workspaceObjectId"], id);
+        let literal = json!({"name":address,"id":"literal","capacityObjectId":"c",
+            "capacityUri":"pbidedicated://region.pbidedicated.windows.net/server"});
+        let script = Script::new(vec![
+            ok(json!([literal])),
+            ok(json!({"Token":"t"})),
+            cluster("node.pbidedicated.windows.net"),
+        ]);
+        let (endpoint, _) = resolve(&script, &address, "Model", &token).unwrap();
+        assert_eq!(endpoint.token_request["workspaceObjectId"], "literal");
+        let both = Script::new(vec![ok(json!([literal, {"name":"Sales Team","id":id}]))]);
+        assert!(matches!(
+            resolve(&both, &address, "Model", &token),
+            Err(Error::InvalidInput(_))
+        ));
+        let wrong_id = format!("Sales Team - {}", uuid::Uuid::nil());
+        assert!(matches!(
+            resolve(&Script::new(vec![list()]), &wrong_id, "Model", &token),
+            Err(Error::WorkspaceNotFound(_))
+        ));
     }
 
     #[test]

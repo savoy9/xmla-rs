@@ -33,6 +33,10 @@ let keywords = connection.discover(&DiscoverRequest::new("DISCOVER_KEYWORDS"))?;
 
 ## Reusing service connections
 
+If more than one workspace has the same name, append ` - <workspace object ID>`
+to the workspace address. The driver rejects ambiguous names instead of
+choosing the first match.
+
 For many small service queries, keep the connection open. The driver sends the
 service's routing hint back on the next request on that transport. If you need
 a new session, reuse the same `ConnectOptions` or a clone. Each open asks your
@@ -92,7 +96,10 @@ completed results on an error) as private. The driver does not redact data.
 ## Model metadata
 
 `metadata` reads a `TMSCHEMA` rowset into structs. Kinds, states and references to
-other objects stay as the engine's numbers.
+other objects stay as the engine's numbers. Starting in 0.8, object IDs and
+references are `u64` rather than `i64` to cover the full XMLA `unsignedLong`
+range. Update explicitly typed keys and joins when upgrading. Raw Discover
+rows still represent values above `i64::MAX` as `Value::Decimal`.
 
 ```rust
 use xmla_rs::{Error, tmschema::{Function, Table}};
@@ -142,16 +149,23 @@ let mut trace = connection.start_trace(&[
     AggregateTableRewriteQuery, ExecutionMetrics, DaxQueryPlan,
 ])?;
 let activity = ActivityId::new_v4();
-let rows = connection.query_with_activity("EVALUATE {1}", activity)?;
-let events = trace.query_events(activity, Duration::from_secs(30))?;
+let (rows, events) = std::thread::scope(|scope| {
+    let collector = scope.spawn(|| trace.query_events(activity, Duration::from_secs(300)));
+    let rows = connection.query_with_activity("EVALUATE {1}", activity);
+    (rows, collector.join().unwrap())
+});
 trace.stop()?;
+let (rows, events) = (rows?, events?);
 ```
 
-The subscription reads on another connection while the query runs. The
-result can arrive seconds before the last events. Use a new activity ID
+The subscription reads on another connection. Collect events concurrently:
+waiting for the query to finish first can fill the 4,096-entry buffer.
+The collection timeout includes the query and the wait for the last events,
+which can arrive seconds after the result. Use a new activity ID
 for each query. `query_events` matches that ID on QueryBegin and uses the
 engine's RequestID for storage events, which have their own ActivityIDs.
-It waits for QueryEnd and, if selected, ExecutionMetrics. For other selections
+It waits for QueryEnd and, if selected, ExecutionMetrics. It skips unrelated
+Discover metrics, even when they arrive after QueryBegin. For other selections
 or to process events as they arrive, use `trace.recv_timeout` instead and
 check the boundaries yourself. `TraceEvent::fields` returns every raw column.
 **Never log the fields.** They can include DAX, model data and identities.
@@ -165,10 +179,17 @@ classes were selected. There's no sequence number to prove an optional event
 or a whole pair was emitted. Check any required fields and compare the events
 with the reported work before computing timings. A missing value isn't zero.
 
-`stop` deletes the trace and reports errors. It does not stop the query;
+`stop` interrupts the subscription, waits for its worker to exit and reports
+errors deleting the trace. It does not stop the query;
 use the connection's `canceller` for that. Dropping the trace attempts the
 same cleanup, including on an early return. A killed process or failed delete
-can leave a trace behind. The five-minute stop time isn't deletion.
+can leave a trace behind. The five-minute stop time isn't deletion. Subscribe
+uses its own five-minute engine timeout and six-minute network timeout;
+the query's timeout still applies to Create and Delete. Discovery, Create and
+Subscribe share one retry wait budget. Subscribe uses the credential that just
+worked for Create. Neither Subscribe nor automatic cleanup calls the token
+provider, so a blocked renewal cannot prevent joining the subscriber. Explicit
+`stop` and `delete_trace` can renew credentials.
 
 To recover even from a crash during startup, use
 `connection.start_trace_with_id(&classes, |id| save_id(id))`. The callback
@@ -223,7 +244,8 @@ assert_eq!(result.rowsets[1].batches[0].num_rows(), 2);
 
 For large queries, read one `arrow_array::RecordBatch` at a time. The
 parser fills columns directly and ends a batch after 4,096 rows, after a
-row brings the batch to 16 MiB of text, or before a warning or result
+row brings estimated column storage to 16 MiB (including fixed-width
+values, dense unions, offsets and text), or before a warning or result
 boundary. A batch size isn't a completion signal.
 
 ```rust

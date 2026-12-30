@@ -8,7 +8,7 @@ use crate::{
     ConnectOptions, Encoding, Error, Result,
     reply::{Reply, find_text},
     soap::Request,
-    transport::{Body, Route, Transport},
+    transport::{Body, Interrupt, Route, Transport},
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use std::{
@@ -37,6 +37,7 @@ pub(super) trait Security: Send {
 struct TcpRoute {
     port: u16,
     timeout: Duration,
+    redact: bool,
 }
 
 /// The engine listening on a local port.
@@ -44,17 +45,46 @@ pub(crate) fn route(port: u16, options: &ConnectOptions) -> impl Route + 'static
     TcpRoute {
         port,
         timeout: options.network_timeout(),
+        redact: options.view_as.enabled(),
     }
 }
 
 impl Route for TcpRoute {
     fn open(&self) -> Result<Box<dyn Transport>> {
+        self.connect(self.timeout, None)
+    }
+
+    fn open_subscription(
+        &self,
+        timeout: Duration,
+        interrupt: &Interrupt,
+    ) -> Result<Box<dyn Transport>> {
+        self.connect(timeout, Some(interrupt))
+    }
+}
+
+impl TcpRoute {
+    fn connect(
+        &self,
+        timeout: Duration,
+        interrupt: Option<&Interrupt>,
+    ) -> Result<Box<dyn Transport>> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(5))?;
+        if let Some(interrupt) = interrupt {
+            let socket = stream.try_clone()?;
+            interrupt.register(move || {
+                let _ = socket.shutdown(std::net::Shutdown::Both);
+            })?;
+        }
         stream.set_nodelay(true)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
-        Ok(Box::new(TcpTransport::sign_in(stream, Sspi::new()?)?))
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        Ok(Box::new(TcpTransport::sign_in(
+            stream,
+            Sspi::new()?,
+            self.redact,
+        )?))
     }
 }
 
@@ -66,7 +96,7 @@ struct TcpTransport<S, C> {
 }
 
 impl<S: Read + Write, C: Security> TcpTransport<S, C> {
-    fn sign_in(stream: S, security: C) -> Result<Self> {
+    fn sign_in(stream: S, security: C, redact: bool) -> Result<Self> {
         let mut this = Self {
             stream: BufReader::new(stream),
             security,
@@ -77,7 +107,7 @@ impl<S: Read + Write, C: Security> TcpTransport<S, C> {
             let (token, is_finished) = this.security.step(&server)?;
             if !(is_finished && token.is_empty()) {
                 let options = if round_trip == 0 { 0 } else { dime::NEGOTIATED };
-                server = this.authenticate(options, &token)?;
+                server = this.authenticate(options, &token, redact)?;
                 if !server.is_empty() {
                     continue;
                 }
@@ -98,7 +128,7 @@ impl<S: Read + Write, C: Security> TcpTransport<S, C> {
     }
 
     /// Sends one sign-in token and returns the engine's.
-    fn authenticate(&mut self, options: u8, token: &[u8]) -> Result<Vec<u8>> {
+    fn authenticate(&mut self, options: u8, token: &[u8], redact: bool) -> Result<Vec<u8>> {
         let envelope = format!(
             "<Envelope xmlns=\"http://schemas.xmlsoap.org/soap/envelope/\"><Body>\
              <Authenticate xmlns=\"http://schemas.microsoft.com/analysisservices/2003/ext\">\
@@ -116,7 +146,7 @@ impl<S: Read + Write, C: Security> TcpTransport<S, C> {
                 .map_err(|_| Error::Protocol("a sign-in token that is not base64".into())),
             None => {
                 // A refusal arrives as an ordinary error reply.
-                Reply::read(reply.as_bytes(), false)?;
+                Reply::read(reply.as_bytes(), redact)?;
                 Err(Error::Protocol("a sign-in reply without a token".into()))
             }
         }
@@ -307,6 +337,14 @@ mod tests {
     type Sent = Arc<Mutex<Vec<Vec<u8>>>>;
 
     fn sign_in(replies: Vec<Vec<u8>>, encrypted: bool) -> Result<(TcpTransport<Wire, Fake>, Sent)> {
+        sign_in_with_redaction(replies, encrypted, false)
+    }
+
+    fn sign_in_with_redaction(
+        replies: Vec<Vec<u8>>,
+        encrypted: bool,
+        redact: bool,
+    ) -> Result<(TcpTransport<Wire, Fake>, Sent)> {
         let sent = Sent::default();
         let wire = Wire {
             replies: replies.into(),
@@ -317,7 +355,7 @@ mod tests {
             steps: 0,
             encrypted,
         };
-        Ok((TcpTransport::sign_in(wire, fake)?, sent))
+        Ok((TcpTransport::sign_in(wire, fake, redact)?, sent))
     }
 
     fn request(text: &str) -> Request {
@@ -334,9 +372,9 @@ mod tests {
         Reply::read(transport.reply()?, false)
     }
 
-    const REPLY: &str = "<Envelope><Body><root><schema><complexType name=\"row\"><element \
-        name=\"n\" type=\"long\"/></complexType></schema><row><n>1</n></row><row><n>2</n></row>\
-        </root></Body></Envelope>";
+    const REPLY: &str = "<Envelope><Body><ExecuteResponse><return><root><schema>\
+        <complexType name=\"row\"><element name=\"n\" type=\"long\"/></complexType></schema>\
+        <row><n>1</n></row><row><n>2</n></row></root></return></ExecuteResponse></Body></Envelope>";
 
     #[test]
     fn actual_reply_type_wins_without_resending() {
@@ -428,6 +466,22 @@ mod tests {
         let (mut transport, _) = sign_in(replies, true).unwrap();
         let result = exchange(&mut transport, "q");
         assert!(matches!(result, Err(Error::Protocol(why)) if why == "bad tag"));
+    }
+
+    #[test]
+    fn view_as_withholds_the_windows_user_in_sign_in_faults() {
+        let refusal = "<Envelope><Body><Fault><faultcode>X.0x1</faultcode>\
+            <faultstring>caller@example.invalid refused</faultstring></Fault></Body></Envelope>";
+        let refusal = dime::frame(0, refusal.as_bytes()).unwrap();
+        for redact in [true, false] {
+            let replies = vec![handshake("challenge"), refusal.clone()];
+            let error = sign_in_with_redaction(replies, true, redact).err().unwrap();
+            assert_eq!(
+                format!("{error} {error:?}").contains("caller@example.invalid"),
+                !redact
+            );
+            assert!(matches!(error, Error::Server(e) if e.primary().unwrap().code == Some(1)));
+        }
     }
 
     #[test]

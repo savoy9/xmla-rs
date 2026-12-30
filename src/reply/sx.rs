@@ -49,14 +49,22 @@ struct QName {
 }
 
 fn ncname(s: &str) -> bool {
+    // XML 1.0 (Fifth Edition), productions [4] and [4a], excluding ':'.
+    fn start(c: char) -> bool {
+        matches!(c,
+            'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}'
+            | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}'
+            | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}'
+            | '\u{3001}'..='\u{d7ff}' | '\u{f900}'..='\u{fdcf}' | '\u{fdf0}'..='\u{fffd}'
+            | '\u{10000}'..='\u{effff}'
+        )
+    }
     let mut chars = s.chars();
-    let start = |c: char| c == '_' || c.is_alphabetic();
-    chars.next().is_some_and(start)
-        && chars.all(|c| {
-            start(c)
-                || c.is_ascii_digit()
-                || matches!(c, '-' | '.' | '\u{b7}' | '\u{300}'..='\u{36f}')
-        })
+    chars.next().is_some_and(start) && chars.all(|c| {
+        start(c)
+            || c.is_ascii_digit()
+            || matches!(c, '-' | '.' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
+    })
 }
 
 fn check_binding(prefix: &str, uri: &str) -> Result<()> {
@@ -180,7 +188,7 @@ impl<R: Read> Reader<R> {
             let local = lookup(l)?;
             let name = if l == 0 {
                 // DISCOVER_XML_METADATA also marks declarations with the XMLNS URI.
-                if (ns != 0 && !(self.embedded && uri == XMLNS))
+                if (ns != 0 && uri != XMLNS)
                     || !(prefix == "xmlns" || prefix.strip_prefix("xmlns:").is_some_and(ncname))
                 {
                     return Err(bad("invalid namespace declaration"));
@@ -350,9 +358,9 @@ impl<R: Read> Reader<R> {
     fn bind(&mut self, id: usize, scope: usize, used: &[usize], event: &mut String) -> Result<()> {
         // MS-BINXML 2.1.7 permits implicit declarations. Within one element,
         // explicit and implicit bindings must agree, regardless of attribute order.
-        for (position, i) in std::iter::once(id).chain(used.iter().copied()).enumerate() {
+        for (i, attr) in used.iter().map(|&i| (i, true)).chain([(id, false)]) {
             let n = &self.qnames[i];
-            if n.local == 0 || (position != 0 && n.prefix == 0) {
+            if n.local == 0 || (attr && n.prefix == 0) {
                 continue;
             }
             let prefix = &self.names[n.prefix];
@@ -367,7 +375,7 @@ impl<R: Read> Reader<R> {
                 continue;
             }
             self.bindings.push((prefix.clone(), uri.clone()));
-            if self.embedded {
+            if self.embedded || (attr && self.envelope_budget.is_some()) {
                 event.push_str(" xmlns");
                 if !prefix.is_empty() {
                     event.push(':');
@@ -385,10 +393,13 @@ impl<R: Read> Reader<R> {
         if self.envelope_budget.is_some() {
             return uri == ROWSET;
         }
-        let parent = self.stack.last().map(|&(i, _)| {
-            let n = &self.qnames[i];
-            (self.names[n.uri].as_str(), self.names[n.local].as_str())
-        });
+        let ancestor = |depth| {
+            self.stack.iter().rev().nth(depth).map(|&(i, _)| {
+                let n = &self.qnames[i];
+                (self.names[n.uri].as_str(), self.names[n.local].as_str())
+            })
+        };
+        let parent = ancestor(0);
         match parent {
             None => (uri, local) == (SOAP, "Envelope"),
             Some((SOAP, "Envelope")) => {
@@ -405,6 +416,12 @@ impl<R: Read> Reader<R> {
             ),
             Some((ROWSET, _)) => uri == ROWSET,
             Some((XSD, _)) => uri == XSD,
+            Some((SOAP, "Fault")) if matches!(local, "faultcode" | "faultstring") => {
+                matches!(uri, "" | SOAP)
+            }
+            Some(("" | SOAP, "detail")) if uri.is_empty() && local == "Error" => {
+                ancestor(1) == Some((SOAP, "Fault"))
+            }
             _ => match local {
                 "Envelope" | "Header" | "Body" | "schema" | "row" => false,
                 "Fault" | "faultcode" | "faultstring" => uri == SOAP,
@@ -414,6 +431,35 @@ impl<R: Read> Reader<R> {
                 _ => uri != ROWSET && uri != XSD,
             },
         }
+    }
+
+    pub(super) fn inherit_namespaces(&mut self, root: &mut BytesStart<'_>) -> Result<()> {
+        // QName-valued attributes may reference prefixes absent from element names.
+        let mut seen = std::collections::HashSet::new();
+        for attr in root.attributes().flatten() {
+            let key = attr.key.as_ref();
+            if key == "xmlns" {
+                seen.insert(String::new());
+            } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+                seen.insert(prefix.to_owned());
+            }
+        }
+        let before = root.len();
+        for (prefix, uri) in self.bindings.iter().rev() {
+            if !seen.insert(prefix.clone()) {
+                continue;
+            }
+            let key = if prefix.is_empty() {
+                "xmlns".to_owned()
+            } else {
+                format!("xmlns:{prefix}")
+            };
+            root.push_attribute((key.as_str(), uri.as_str()));
+            if root.len() > MAX_BYTES {
+                return Err(bad("oversize XML cell"));
+            }
+        }
+        self.charge(root.len() - before)
     }
 
     fn resolve(&self, prefix: &str) -> Option<&str> {
@@ -535,6 +581,7 @@ impl<R: Read> Reader<R> {
             self.lexical()?
         };
         self.finish()?;
+        self.charge(text.len())?;
         Ok(text)
     }
 
@@ -616,7 +663,11 @@ impl<R: Read> Reader<R> {
         }
     }
 
-    pub(super) fn cell(&mut self, start: &BytesStart<'_>, field: &Field) -> Result<Value> {
+    pub(super) fn cell_type(
+        &self,
+        start: &BytesStart<'_>,
+        field: &Field,
+    ) -> Result<Option<String>> {
         let own = attribute(start, "type")?;
         if let Some(t) = &own {
             self.validate_type(t)?;
@@ -627,27 +678,24 @@ impl<R: Read> Reader<R> {
         {
             return Err(bad("conflicting cell type"));
         }
-        // Desktop omits xsi:type for binary variants. The atom carries the cell type.
-        if own.is_none() && declared.is_none() {
-            let token = self.token()?;
-            let value = self.atom(token)?;
-            self.finish()?;
-            return self.account(value);
-        }
-        let schema = declared
-            .or(own.as_deref())
-            .ok_or_else(|| bad("untyped variant cell"))?;
-        let schema = schema.rsplit(':').next().unwrap();
-        let ty = &field.column.data_type;
+        Ok(own)
+    }
+
+    pub(super) fn cell(&mut self, own: Option<String>, field: &Field) -> Result<Value> {
         let override_type = own.as_deref().map(ColumnType::from_schema);
-        let ty = override_type.as_ref().unwrap_or(ty);
-        if self.peek()? == Some(END) && *ty == ColumnType::Text {
+        let ty = override_type.as_ref().unwrap_or(&field.column.data_type);
+        if matches!(ty, ColumnType::Text | ColumnType::Variant) && self.peek()? == Some(END) {
             self.finish()?;
             return Ok(Value::Text(String::new()));
         }
         let token = self.token()?;
         let value = self.atom(token)?;
         self.finish()?;
+        // Desktop omits xsi:type for binary variants. The atom carries the cell type.
+        let Some(schema) = field.declared.as_deref().or(own.as_deref()) else {
+            return self.account(value);
+        };
+        let schema = schema.rsplit(':').next().unwrap();
         // DISCOVER_LITERALS writes even declared integers as NVARCHAR.
         let value = match (ty, value) {
             (ColumnType::Text, Value::Integer(n)) if self.discover && schema == "string" => {

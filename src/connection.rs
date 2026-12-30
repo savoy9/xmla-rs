@@ -2,14 +2,14 @@
 
 use crate::{
     ConnectOptions, Error, Query, QueryResult, Result, ResultStream, Rowset, TokenSource,
-    retry::{Repeat, Retrier},
+    retry::{Attempts, Repeat, Retrier},
     service,
     soap::{Context, ENGINE, Request, Session, escape},
     tmschema::MetadataRow,
     trace::{self, ActivityId, EventClass, Trace, TraceInfo},
     transport::{Route, Transport, exchange, stream},
 };
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// A blocking XMLA session for one Power BI semantic model.
 ///
@@ -111,6 +111,7 @@ impl Connection {
             context: context.clone(),
             session: session.into(),
             retrier,
+            dispatch: Arc::default(),
         };
         let mut connection = Self {
             transport,
@@ -159,7 +160,7 @@ impl Connection {
     }
 
     fn run(&mut self, request: Request, repeat: Repeat) -> Result<QueryResult> {
-        let attempts = self.canceller.retrier.start(repeat);
+        let attempts = self.canceller.start(repeat);
         let reply = exchange(
             ready(&mut self.transport, &self.canceller)?,
             &request,
@@ -180,7 +181,7 @@ impl Connection {
     /// connection that drops later is an error in the stream.
     pub fn query_stream<'a>(&mut self, dax: impl Into<Query<'a>>) -> Result<ResultStream<'_>> {
         let request = self.query_request(dax.into(), None)?;
-        let attempts = self.canceller.retrier.start(self.query_repeat());
+        let attempts = self.canceller.start(self.query_repeat());
         stream(
             ready(&mut self.transport, &self.canceller)?,
             &request,
@@ -202,7 +203,7 @@ impl Connection {
     #[cfg(feature = "arrow")]
     pub fn query_arrow<'a>(&mut self, dax: impl Into<Query<'a>>) -> Result<crate::ArrowResult> {
         let request = self.query_request(dax.into(), None)?;
-        let attempts = self.canceller.retrier.start(self.query_repeat());
+        let attempts = self.canceller.start(self.query_repeat());
         crate::transport::exchange_with(
             ready(&mut self.transport, &self.canceller)?,
             &request,
@@ -243,7 +244,7 @@ impl Connection {
         let request = self
             .context
             .discover(Session::Use(&self.canceller.session), request)?;
-        let attempts = self.canceller.retrier.start(Repeat::Always);
+        let attempts = self.canceller.start(Repeat::Always);
         let transport = ready(&mut self.transport, &self.canceller)?;
         let mut rowsets = exchange(transport, &request, attempts)?.rowsets;
         match (rowsets.pop(), rowsets.is_empty()) {
@@ -260,12 +261,13 @@ impl Connection {
         let request = self
             .context
             .discover(Session::Use(&self.canceller.session), request)?;
-        let attempts = self.canceller.retrier.start(Repeat::Always);
+        let attempts = self.canceller.start(Repeat::Always);
         stream(
             ready(&mut self.transport, &self.canceller)?,
             &request,
             attempts,
         )
+        .map(ResultStream::discover)
     }
 
     /// Reads all rows of a [`tmschema`](crate::tmschema) rowset.
@@ -293,6 +295,8 @@ impl Connection {
     /// database. Uses the current session, including any effective user or roles, and
     /// returns an engine refusal as [`Error::Server`] without trying another identity.
     pub fn clear_cache(&mut self) -> Result<()> {
+        let retrier = self.canceller.retrier.clone();
+        let _budget = retrier.share_budget();
         let mut request = DiscoverRequest::new("DBSCHEMA_CATALOGS");
         if let Some(name) = &self.context.catalog {
             request = request.restrict("CATALOG_NAME", name);
@@ -360,9 +364,12 @@ impl Connection {
         before_create: impl FnOnce(&str) -> Result<()>,
     ) -> Result<Trace> {
         self.check_trace_access()?;
+        let retrier = self.canceller.retrier.clone();
+        let budget = retrier.share_budget();
         let catalog = self.discover(&DiscoverRequest::new("DISCOVER_TRACE_EVENT_CATEGORIES"))?;
         Trace::start(
             self.canceller.route.clone(),
+            budget.independent_retrier(),
             &self.context,
             &self.canceller.session,
             classes,
@@ -385,6 +392,8 @@ impl Connection {
     /// Stops and removes one trace by ID. Rejects objects whose current name and ID
     /// do not both match this driver's naming convention. Check that the owner is gone first.
     pub fn delete_trace(&mut self, id: &str) -> Result<()> {
+        let retrier = self.canceller.retrier.clone();
+        let budget = retrier.share_budget();
         if !self
             .traces()?
             .iter()
@@ -392,7 +401,12 @@ impl Connection {
         {
             return Err(Error::InvalidInput("not an existing xmla-rs trace".into()));
         }
-        trace::delete(&*self.canceller.route, &self.context, id)
+        trace::delete(
+            &*self.canceller.route,
+            &self.context,
+            id,
+            budget.independent_retrier().start(Repeat::IfNotRun),
+        )
     }
 
     fn check_trace_access(&self) -> Result<()> {
@@ -414,7 +428,7 @@ impl Connection {
         let request = self
             .context
             .statement(Session::End(&self.canceller.session), "");
-        let attempts = self.canceller.retrier.start(Repeat::Never);
+        let attempts = self.canceller.start(Repeat::Never);
         let transport = ready(&mut self.transport, &self.canceller)?;
         match exchange(transport, &request, attempts) {
             // This is also how the engine confirms that the session ended.
@@ -442,19 +456,73 @@ pub struct Canceller {
     context: Context,
     session: Arc<str>,
     retrier: Arc<Retrier>,
+    dispatch: Arc<Dispatch>,
+}
+
+#[derive(Default)]
+struct Dispatch {
+    pending: Mutex<usize>,
+    idle: Condvar,
+    serial: Mutex<()>,
+}
+
+struct PendingCancel<'a>(&'a Dispatch);
+
+impl Drop for PendingCancel<'_> {
+    fn drop(&mut self) {
+        let mut pending = self
+            .0
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *pending -= 1;
+        if *pending == 0 {
+            self.0.idle.notify_all();
+        }
+    }
 }
 
 impl Canceller {
+    fn start(&self, repeat: Repeat) -> Attempts<'_> {
+        // Snapshot the generation only after any session-wide Cancel finishes.
+        // Release before I/O so the new request itself remains cancellable.
+        let pending = self
+            .dispatch
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _gate = self
+            .dispatch
+            .idle
+            .wait_while(pending, |n| *n != 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        self.retrier.start(repeat)
+    }
+
     /// Asks the engine to stop what the connection is running, over a separate connection.
     ///
-    /// The stopped call returns an [`Error::Server`] for which
-    /// [`is_cancelled`](crate::ServerError::is_cancelled) is true, and the connection stays usable.
+    /// A call stopped by the engine returns an [`Error::Server`] for which
+    /// [`is_cancelled`](crate::ServerError::is_cancelled) is true. If stopped during
+    /// setup before sending, it returns [`Error::Io`] with [`std::io::ErrorKind::Interrupted`].
+    /// The connection stays usable.
     /// The request can still finish first, and nothing happens if none is running. A request that
     /// starts later is not affected.
     ///
     /// A call that is waiting to be retried isn't sent again. It returns the error it was going to
     /// retry. The cancel itself is never retried, because a late one could stop the next request.
     pub fn cancel(&self) -> Result<()> {
+        // Count queued cancels too: a mutex alone can admit a query between two of them.
+        *self
+            .dispatch
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) += 1;
+        let _pending = PendingCancel(&self.dispatch);
+        let _gate = self
+            .dispatch
+            .serial
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.retrier.cancel();
         let mut transport = self.route.open()?;
         let request = self.context.cancel(&self.session);
@@ -505,9 +573,9 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    const REPLY: &str = "<Envelope><Header><Session SessionId=\"S\"/></Header><Body><root><schema>\
+    const REPLY: &str = "<Envelope><Header><Session SessionId=\"S\"/></Header><Body><ExecuteResponse><root><schema>\
         <complexType name=\"row\"><element name=\"n\" type=\"long\"/></complexType></schema>\
-        <row><n>1</n></row></root></Body></Envelope>";
+        <row><n>1</n></row></root></ExecuteResponse></Body></Envelope>";
 
     /// Can be used again only after a reply was read to its end, like a local connection.
     struct Once {
@@ -546,6 +614,99 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(Box::new(Once { reply: b"" }))
         }
+    }
+
+    #[test]
+    fn mutable_statements_remain_query_arguments() {
+        let options = ConnectOptions::default();
+        let mut connection = Connection::open(
+            Arc::new(Counted::default()),
+            None,
+            &options,
+            Retrier::new(&options),
+        )
+        .unwrap();
+        let mut dax = String::from("q");
+        assert_eq!(connection.query(&mut dax).unwrap().rowsets.len(), 1);
+        assert_eq!(
+            connection.query_stream(dax.as_mut_str()).unwrap().count(),
+            3
+        );
+    }
+
+    #[test]
+    fn delayed_cancel_cannot_overtake_the_next_request() {
+        use std::{
+            sync::{Barrier, mpsc},
+            thread,
+            time::Duration,
+        };
+        struct Paused {
+            opens: AtomicUsize,
+            entered: Barrier,
+            resume: Barrier,
+        }
+        impl Route for Paused {
+            fn open(&self) -> Result<Box<dyn Transport>> {
+                if self.opens.fetch_add(1, Ordering::Relaxed) > 0 {
+                    self.entered.wait();
+                    self.resume.wait();
+                }
+                Ok(Box::new(Once { reply: b"" }))
+            }
+        }
+        let route = Arc::new(Paused {
+            opens: AtomicUsize::new(0),
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+        });
+        let options = ConnectOptions::default();
+        let mut connection =
+            Connection::open(route.clone(), None, &options, Retrier::new(&options)).unwrap();
+        let cancel = connection.canceller();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(|| cancel.cancel().unwrap());
+            route.entered.wait();
+            s.spawn(move || {
+                connection.discover(&DiscoverRequest::new("test")).unwrap();
+                tx.send(()).unwrap();
+            });
+            let early = rx.recv_timeout(Duration::from_millis(150));
+            s.spawn(|| cancel.cancel().unwrap());
+            while *cancel.dispatch.pending.lock().unwrap() != 2 {
+                thread::yield_now();
+            }
+            route.resume.wait();
+            route.entered.wait();
+            let between = rx.recv_timeout(Duration::from_millis(150));
+            route.resume.wait();
+            assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)));
+            assert!(matches!(between, Err(mpsc::RecvTimeoutError::Timeout)));
+            rx.recv().unwrap();
+        });
+    }
+
+    #[test]
+    fn cancel_during_socket_replacement_prevents_sending() {
+        let options = ConnectOptions::default();
+        let cancel = Retrier::new(&options);
+        struct Reopen(Arc<Retrier>, AtomicUsize);
+        impl Route for Reopen {
+            fn open(&self) -> Result<Box<dyn Transport>> {
+                if self.1.fetch_add(1, Ordering::Relaxed) > 0 {
+                    self.0.cancel();
+                }
+                Ok(Box::new(Once { reply: b"" }))
+            }
+        }
+        let route = Arc::new(Reopen(cancel.clone(), AtomicUsize::new(0)));
+        let mut connection = Connection::open(route, None, &options, cancel).unwrap();
+        drop(connection.query_stream("q").unwrap());
+        assert!(
+            matches!(connection.query("cancelled"), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+        );
+        connection.query("next").unwrap();
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! Hand-written replies in the shapes the engines use.
 
+mod sx_regressions;
+
 use super::*;
 use crate::ServerError;
 
@@ -242,7 +244,7 @@ fn sx_discover_keeps_metadata_lexical_forms_and_embedded_xml() {
     let mut doc = vec![0xf8, 6, 0x11, 2, b'&', 0, b'\r', 0, 0xf7];
     let reply = sx_read(&sx_sample(true, "xmlDocument", &doc)).unwrap();
     assert_eq!(reply.rowsets[0].rows, [[Value::Xml(
-        r#"<n><xsd:element xmlns:xsd="http://www.w3.org/2001/XMLSchema">&amp;&#13;</xsd:element></n>"#.into()
+        r#"<n xmlns="urn:schemas-microsoft-com:xml-analysis:rowset"><xsd:element xmlns:xsd="http://www.w3.org/2001/XMLSchema">&amp;&#13;</xsd:element></n>"#.into()
     )]]);
     doc[2] = 0xee;
     assert!(sx_read(&sx_sample(true, "xmlDocument", &doc)).is_err());
@@ -356,6 +358,128 @@ fn text(s: &str) -> Value {
 }
 
 #[test]
+fn review_discover_requires_one_rowset_without_masking_faults() {
+    for (content, count) in [
+        (String::new(), 0),
+        (number(1), 1),
+        (format!("{}{}", number(1), number(2)), 2),
+    ] {
+        let xml = execute(&content).replace("ExecuteResponse", "DiscoverResponse");
+        let mut stream = ResultStream::new(xml.as_bytes(), false).discover();
+        let result = stream.by_ref().collect::<Result<Vec<_>>>();
+        assert_eq!(result.is_ok(), count == 1);
+        assert!(stream.next().is_none());
+    }
+    let xml = fault("");
+    let mut stream = ResultStream::new(xml.as_bytes(), false).discover();
+    assert!(matches!(stream.next(), Some(Err(Error::Server(_)))));
+}
+
+#[test]
+fn review_float_rounds_before_widening() {
+    let xml = execute(&root(
+        &[
+            r#"name="f" type="xsd:float""#,
+            r#"name="v""#,
+            r#"name="d" type="xsd:double""#,
+        ],
+        r#"<row><f>0.1</f><v xsi:type="xsd:float">0.1</v><d>0.1</d></row>"#,
+    ));
+    let mut atom = vec![3];
+    atom.extend(0.1_f32.to_le_bytes());
+    let binary = sx_read(&sx_sample(false, "float", &atom)).unwrap();
+    let f = &binary.rowsets[0].rows[0][0];
+    assert_eq!(
+        only_rowset(&xml).rows[0],
+        [f.clone(), f.clone(), Value::Double(0.1)]
+    );
+}
+
+#[test]
+fn review_xml_inherits_bindings_and_respects_shadowing() {
+    let xml = execute(&root(
+        &[r#"name="Doc" type="xmlDocument""#],
+        r#"<row xmlns:q="urn:first"><Doc><q:x/><y/></Doc></row>
+        <row xmlns:q="urn:second"><Doc xmlns:q="urn:local" xmlns=""><q:z/></Doc></row>"#,
+    ));
+    let rows = only_rowset(&xml).rows;
+    let Value::Xml(a) = &rows[0][0] else { panic!() };
+    let Value::Xml(b) = &rows[1][0] else { panic!() };
+    assert!(a.contains(r#"xmlns:q="urn:first""#));
+    assert!(a.contains(r#"xmlns="urn:schemas-microsoft-com:xml-analysis:rowset""#));
+    assert_eq!(b.matches("xmlns:q=").count(), 1);
+    assert!(b.contains(r#"xmlns:q="urn:local""#) && !b.contains("rowset"));
+}
+
+#[test]
+fn review_requires_a_soap_response() {
+    for inner in [
+        "",
+        "<Body/>",
+        "<Body><Other/></Body>",
+        "<Header><ExecuteResponse/></Header><Body/>",
+        "<Body><Other><ExecuteResponse/></Other></Body>",
+        "<Body><ExecuteResponse/></Body><Body/>",
+    ] {
+        assert!(
+            matches!(
+                read(&format!("<Envelope>{inner}</Envelope>")),
+                Err(Error::Protocol(_))
+            ),
+            "{inner}"
+        );
+    }
+}
+
+#[test]
+fn review_sx_between_cells_accepts_only_xml_whitespace() {
+    for ch in [' ', '\t', '\r', '\n', 'x', '\u{a0}'] {
+        let mut bytes = sx_sample(true, "long", &[1, 1, 0]);
+        let at = bytes.len() - 5;
+        bytes.splice(at..at, [0x11, 1, ch as u8, 0]);
+        assert_eq!(
+            sx_read(&bytes).is_ok(),
+            matches!(ch, ' ' | '\t' | '\r' | '\n'),
+            "{ch:?}"
+        );
+    }
+}
+
+#[test]
+fn review_sx_xml_override_checks_namespace_and_declaration() {
+    let sample = |schema, uri: &str| {
+        let mut value = Vec::new();
+        for s in [uri, "xsi"] {
+            value.extend([0xf0, s.len() as u8]);
+            value.extend(s.encode_utf16().flat_map(u16::to_le_bytes));
+        }
+        value.extend([0xef, 17, 18, 13, 0xf6, 12, 0x11, 11]);
+        value.extend("xmlDocument".encode_utf16().flat_map(u16::to_le_bytes));
+        value.extend([0xf5, 0xf8, 6, 0xf7]);
+        sx_sample(true, schema, &value)
+    };
+    let xsi = "http://www.w3.org/2001/XMLSchema-instance";
+    for schema in ["", "xmlDocument"] {
+        let reply = sx_read(&sample(schema, xsi)).unwrap();
+        assert!(
+            matches!(&reply.rowsets[0].rows[0][0], Value::Xml(doc) if doc.contains("<xsd:element"))
+        );
+    }
+    assert!(sx_read(&sample("long", xsi)).is_err());
+    assert!(sx_read(&sample("", "urn:wrong")).is_err());
+}
+
+#[test]
+fn review_nil_still_counts_as_a_cell_out_of_order() {
+    let columns = [r#"name="a""#, r#"name="b""#];
+    let rows = r#"<row><b xsi:nil="true"/><a/><b/></row>"#;
+    assert!(matches!(
+        read(&execute(&root(&columns, rows))),
+        Err(Error::Protocol(_))
+    ));
+}
+
+#[test]
 fn typed_cells_blanks_and_order() {
     let rowset = only_rowset(&execute(&root(
         &[
@@ -452,8 +576,9 @@ fn nested_tables_lists_and_xml() {
     };
     assert_eq!(kinds.columns[0].name, "Kind");
     assert_eq!(kinds.rows, [[text("a")], [text("b")]]);
-    let doc = r#"<Doc xmlns:p="urn:p" xmlns:q="urn:q"><q:x y="1">&lt;</q:x><z></z></Doc>"#;
-    assert_eq!(row[3], Value::Xml(doc.into()));
+    let Value::Xml(doc) = &row[3] else { panic!() };
+    assert!(doc.starts_with(r#"<p:Doc xmlns:p="urn:p" xmlns:q="urn:q""#));
+    assert!(doc.ends_with(r#"><q:x y="1">&lt;</q:x><z></z></p:Doc>"#));
 }
 
 #[test]

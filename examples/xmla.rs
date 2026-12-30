@@ -67,7 +67,13 @@ fn run(mut connection: Connection, request: &[&str]) -> Result<()> {
 }
 
 fn print(results: ResultStream) -> Result<()> {
-    let mut out = BufWriter::new(stdout().lock());
+    write_results(results, BufWriter::new(stdout().lock()))
+}
+
+fn write_results(
+    results: impl IntoIterator<Item = xmla_rs::Result<ResultEvent>>,
+    mut out: impl Write,
+) -> Result<()> {
     for event in results {
         match event? {
             ResultEvent::RowsetStart(columns) => {
@@ -77,6 +83,7 @@ fn print(results: ResultStream) -> Result<()> {
             ResultEvent::Row(row) => {
                 let cells: Vec<_> = row.iter().map(show).collect();
                 writeln!(out, "{}", cells.join("\t"))?;
+                out.flush()?;
             }
             ResultEvent::RowsetEnd => writeln!(out)?,
             ResultEvent::Warning(warning) => eprintln!("{}", warning.text),
@@ -84,6 +91,32 @@ fn print(results: ResultStream) -> Result<()> {
         }
     }
     Ok(out.flush()?)
+}
+
+#[test]
+fn short_rows_are_visible_before_reading_again() {
+    use std::cell::RefCell;
+    let bytes = RefCell::new(Vec::new());
+    struct Sink<'a>(&'a RefCell<Vec<u8>>);
+    impl Write for Sink<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let row = Ok(ResultEvent::Row(vec![Value::Integer(42)]));
+    let end = std::iter::once_with(|| {
+        assert_eq!(bytes.borrow().as_slice(), b"42\n");
+        Ok(ResultEvent::RowsetEnd)
+    });
+    write_results(
+        std::iter::once(row).chain(end),
+        BufWriter::new(Sink(&bytes)),
+    )
+    .unwrap();
 }
 
 fn show(value: &Value) -> String {

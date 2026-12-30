@@ -63,14 +63,19 @@ impl ViewAs {
             let request =
                 DiscoverRequest::new("DBSCHEMA_CATALOGS").restrict("CATALOG_NAME", catalog);
             let catalogs = connection.discover(&request)?;
-            // Desktop ActAs and dynamic roles on the service append the user.
-            // Only remove a suffix confirmed independently by the session.
-            let actual = catalogs
-                .single_text("ROLES")
-                .map(|list| match list.rsplit_once(',') {
-                    Some((names, suffix)) if Some(suffix) == user => names,
-                    _ => list,
-                });
+            let mut actual = catalogs.single_text("ROLES");
+            // ActAs and dynamic security can append the session user. Counting that
+            // suffix as a role could hide the engine dropping an unknown role.
+            if let Some(list) = actual
+                && list.rsplit(',').next() == user
+            {
+                if same_roles(roles, list) {
+                    return Err(Error::SignIn(
+                        "ambiguous catalog roles: the last name matches the session user".into(),
+                    ));
+                }
+                actual = list.rsplit_once(',').map(|(names, _)| names);
+            }
             if catalogs.single_text("CATALOG_NAME") != Some(catalog)
                 || !actual.is_some_and(|list| same_roles(roles, list))
             {
@@ -99,4 +104,84 @@ fn same_roles(roles: &[String], list: &str) -> bool {
     expected.sort_unstable();
     actual.sort_unstable();
     actual == expected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ConnectOptions,
+        retry::Retrier,
+        soap::Request,
+        transport::{Body, Route, Transport},
+    };
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Catalog {
+        roles: &'static str,
+        reply: String,
+    }
+
+    impl Route for Catalog {
+        fn open(&self) -> Result<Box<dyn Transport>> {
+            Ok(Box::new(self.clone()))
+        }
+    }
+
+    impl Transport for Catalog {
+        fn send(&mut self, request: &Request) -> Result<()> {
+            let response = if request.envelope.contains("DISCOVER_PROPERTIES") {
+                r#"<DiscoverResponse><return><root><schema><complexType name="row">
+                <element name="PropertyName" type="string"/><element name="Value" type="string"/>
+                </complexType></schema><row><PropertyName>UserName</PropertyName>
+                <Value>caller@example.invalid</Value></row></root></return></DiscoverResponse>"#
+                    .to_owned()
+            } else if request.envelope.contains("DBSCHEMA_CATALOGS") {
+                format!(
+                    r#"<DiscoverResponse><return><root><schema><complexType name="row">
+                <element name="CATALOG_NAME" type="string"/><element name="ROLES" type="string"/>
+                </complexType></schema><row><CATALOG_NAME>Model</CATALOG_NAME>
+                <ROLES>{}</ROLES></row></root></return></DiscoverResponse>"#,
+                    self.roles
+                )
+            } else {
+                "<ExecuteResponse><return><root/></return></ExecuteResponse>".to_owned()
+            };
+            self.reply = format!(
+                r#"<Envelope><Header><Session SessionId="S"/></Header><Body>{response}</Body></Envelope>"#
+            );
+            Ok(())
+        }
+
+        fn reply(&mut self) -> Result<Body<'_>> {
+            Ok(self.reply.as_bytes().into())
+        }
+    }
+
+    #[test]
+    fn a_username_suffix_alone_cannot_confirm_a_same_named_role() {
+        let connect = |roles, options: &ConnectOptions| {
+            let route = Arc::new(Catalog {
+                roles,
+                reply: String::new(),
+            });
+            Connection::open(route, Some("Model".into()), options, Retrier::new(options))
+        };
+        assert!(matches!(
+            connect("caller@example.invalid", &ConnectOptions::default().roles(["caller@example.invalid"])),
+            Err(Error::SignIn(why)) if why.contains("ambiguous")
+        ));
+        let options = ConnectOptions::default().roles(["Limited", "caller@example.invalid"]);
+        assert!(matches!(
+            connect("Limited,caller@example.invalid", &options),
+            Err(Error::SignIn(why)) if why.contains("ambiguous")
+        ));
+        connect(
+            "Limited,caller@example.invalid,caller@example.invalid",
+            &options,
+        )
+        .unwrap();
+        connect("caller@example.invalid,Limited", &options).unwrap();
+    }
 }
