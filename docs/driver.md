@@ -185,7 +185,11 @@ use the connection's `canceller` for that. Dropping the trace attempts the
 same cleanup, including on an early return. A killed process or failed delete
 can leave a trace behind. The five-minute stop time isn't deletion. Subscribe
 uses its own five-minute engine timeout and six-minute network timeout;
-the query's timeout still applies to Create and Delete.
+the query's timeout still applies to Create and Delete. Discovery, Create and
+Subscribe share one retry wait budget. Subscribe uses the credential that just
+worked for Create. Neither Subscribe nor automatic cleanup calls the token
+provider, so a blocked renewal cannot prevent joining the subscriber. Explicit
+`stop` and `delete_trace` can renew credentials.
 
 To recover even from a crash during startup, use
 `connection.start_trace_with_id(&classes, |id| save_id(id))`. The callback

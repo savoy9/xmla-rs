@@ -45,6 +45,24 @@ type Budget = Arc<Mutex<Duration>>;
 
 pub(crate) struct SharedBudget<'a>(&'a Retrier);
 
+impl SharedBudget<'_> {
+    /// Trace startup shares the call's wait budget, but stopping the subscriber
+    /// must not cancel requests on the query connection.
+    pub(crate) fn independent_retrier(&self) -> Arc<Retrier> {
+        let retrier = Retrier::new(&self.0.options);
+        *retrier
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = self
+            .0
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        retrier
+    }
+}
+
 impl Drop for SharedBudget<'_> {
     fn drop(&mut self) {
         *self.0.shared.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -191,6 +209,17 @@ impl Attempts<'_> {
     /// Whether anything was cancelled since the request started.
     pub(crate) fn is_cancelled(&self) -> bool {
         self.retrier.cancels() != self.cancels
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "request cancelled before sending",
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 

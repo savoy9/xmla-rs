@@ -217,7 +217,10 @@ fn text_cell<R: Read>(xml: &mut Xml<R>, start: &BytesStart<'_>, field: &Field) -
                 return Err(protocol("floating-point overflow"));
             }
             let significand = text.split(['e', 'E']).next().unwrap();
-            if n == 0.0 && significand.bytes().any(|b| matches!(b, b'1'..=b'9')) {
+            if schema != "float"
+                && n == 0.0
+                && significand.bytes().any(|b| matches!(b, b'1'..=b'9'))
+            {
                 return Err(protocol("floating-point underflow"));
             }
             Ok(Value::Double(n))

@@ -48,7 +48,7 @@ pub use uuid::Uuid as ActivityId;
 
 use crate::{
     Error, Result, ResultEvent, Rowset,
-    retry::{Repeat, Retrier},
+    retry::{Attempts, Repeat, Retrier},
     soap::{Context, ENGINE, Session, escape},
     transport::{Interrupt, Route, exchange, stream},
 };
@@ -64,18 +64,18 @@ use std::{
 const PREFIX: &str = "xmla-rs-";
 const LIFETIME: Duration = Duration::from_secs(300);
 
-fn command(route: &dyn Route, context: &Context, xml: &str) -> Result<()> {
+fn command(route: &dyn Route, context: &Context, xml: &str, attempts: Attempts<'_>) -> Result<()> {
     let request = context.execute(Session::Stateless, xml);
-    let retrier = Retrier::new(&context.options);
-    exchange(
-        &mut *route.open()?,
-        &request,
-        retrier.start(Repeat::IfNotRun),
-    )?;
+    exchange(&mut *route.open()?, &request, attempts)?;
     Ok(())
 }
 
-pub(crate) fn delete(route: &dyn Route, context: &Context, id: &str) -> Result<()> {
+pub(crate) fn delete(
+    route: &dyn Route,
+    context: &Context,
+    id: &str,
+    attempts: Attempts<'_>,
+) -> Result<()> {
     command(
         route,
         context,
@@ -83,6 +83,7 @@ pub(crate) fn delete(route: &dyn Route, context: &Context, id: &str) -> Result<(
             "<Delete xmlns=\"{ENGINE}\"><Object><TraceID>{}</TraceID></Object></Delete>",
             escape(id)
         ),
+        attempts,
     )
 }
 
@@ -96,7 +97,7 @@ struct Registration {
 }
 
 impl Registration {
-    fn remove(&self) -> Result<()> {
+    fn remove(&self, repeat: Repeat) -> Result<()> {
         self.interrupt.stop();
         self.retrier.cancel();
         let mut deleted = self
@@ -104,7 +105,8 @@ impl Registration {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !*deleted {
-            delete(&*self.route, &self.context, &self.id)?;
+            let retrier = Retrier::new(&self.context.options);
+            delete(&*self.route, &self.context, &self.id, retrier.start(repeat))?;
             *deleted = true;
         }
         Ok(())
@@ -128,6 +130,7 @@ pub struct Trace {
 impl Trace {
     pub(crate) fn start(
         route: Arc<dyn Route>,
+        retrier: Arc<Retrier>,
         context: &Context,
         session: &str,
         classes: &[EventClass],
@@ -149,7 +152,7 @@ impl Trace {
             context: context.clone(),
             deleted: Mutex::new(false),
             interrupt: Interrupt::default(),
-            retrier: Retrier::new(&context.options),
+            retrier,
         });
         let (tx, events) = mpsc::sync_channel(4096);
         // Arm cleanup before Create: even a lost reply can leave a server object.
@@ -159,7 +162,12 @@ impl Trace {
             events,
             worker: None,
         };
-        command(&*registration.route, context, &create)?;
+        command(
+            &*registration.route,
+            context,
+            &create,
+            registration.retrier.start(Repeat::IfNotRun),
+        )?;
         let selected = classes.to_vec();
         // Return the terminal error through join: sending it on a full channel
         // would block the worker while stop waits for it to exit.
@@ -168,7 +176,8 @@ impl Trace {
             .spawn(move || {
                 let result = subscribe(&registration, &selected, &tx);
                 if result.is_err() {
-                    let _ = registration.remove();
+                    // Never run a credential provider on the worker being joined.
+                    let _ = registration.remove(Repeat::Never);
                 }
                 result
             })?;
@@ -297,13 +306,13 @@ impl Trace {
     /// Interrupts the subscription, joins the worker and deletes the server trace. This does not
     /// cancel a running query or certify that all its events were received.
     pub fn stop(self) -> Result<()> {
-        self.registration.remove()
+        self.registration.remove(Repeat::IfNotRun)
     }
 }
 
 impl Drop for Trace {
     fn drop(&mut self) {
-        let _ = self.registration.remove();
+        let _ = self.registration.remove(Repeat::Never);
         let _ = self.join();
     }
 }

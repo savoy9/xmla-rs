@@ -244,7 +244,7 @@ fn sx_discover_keeps_metadata_lexical_forms_and_embedded_xml() {
     let mut doc = vec![0xf8, 6, 0x11, 2, b'&', 0, b'\r', 0, 0xf7];
     let reply = sx_read(&sx_sample(true, "xmlDocument", &doc)).unwrap();
     assert_eq!(reply.rowsets[0].rows, [[Value::Xml(
-        r#"<n><xsd:element xmlns:xsd="http://www.w3.org/2001/XMLSchema">&amp;&#13;</xsd:element></n>"#.into()
+        r#"<n xmlns="urn:schemas-microsoft-com:xml-analysis:rowset"><xsd:element xmlns:xsd="http://www.w3.org/2001/XMLSchema">&amp;&#13;</xsd:element></n>"#.into()
     )]]);
     doc[2] = 0xee;
     assert!(sx_read(&sx_sample(true, "xmlDocument", &doc)).is_err());
@@ -577,8 +577,8 @@ fn nested_tables_lists_and_xml() {
     assert_eq!(kinds.columns[0].name, "Kind");
     assert_eq!(kinds.rows, [[text("a")], [text("b")]]);
     let Value::Xml(doc) = &row[3] else { panic!() };
-    assert!(doc.starts_with(r#"<Doc xmlns:p="urn:p" xmlns:q="urn:q""#));
-    assert!(doc.ends_with(r#"><q:x y="1">&lt;</q:x><z></z></Doc>"#));
+    assert!(doc.starts_with(r#"<p:Doc xmlns:p="urn:p" xmlns:q="urn:q""#));
+    assert!(doc.ends_with(r#"><q:x y="1">&lt;</q:x><z></z></p:Doc>"#));
 }
 
 #[test]

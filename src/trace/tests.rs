@@ -136,6 +136,7 @@ fn replay_with_id(
     (
         Trace::start(
             Arc::new(recording.clone()),
+            Retrier::new(&context.options),
             &context,
             "s<1",
             classes,

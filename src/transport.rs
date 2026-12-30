@@ -50,9 +50,10 @@ pub(crate) trait Transport: Send {
     fn send_with(
         &mut self,
         request: &Request,
-        _attempts: &Attempts<'_>,
+        attempts: &Attempts<'_>,
         _streaming: bool,
     ) -> Result<()> {
+        attempts.check_cancelled()?;
         self.send(request)
     }
 

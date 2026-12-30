@@ -13,6 +13,34 @@ fn string(data: &mut Vec<u8>, token: u8, value: &str) {
 
 // sx_sample has already defined 16 names and 11 QNames at the start of a cell.
 #[test]
+fn xml_cell_inherits_the_namespace_of_a_type_value() {
+    let mut data = sx_sample(true, "", &[]);
+    let cell = data.len() - 8;
+    let mut attrs = Vec::new();
+    for name in [
+        "http://www.w3.org/2000/xmlns/",
+        "xmlns:rs",
+        "http://www.w3.org/2001/XMLSchema-instance",
+        "xsi",
+    ] {
+        string(&mut attrs, 0xf0, name);
+    }
+    attrs.extend([0xef, 17, 18, 0, 0xef, 19, 20, 13, 0xf6, 12]);
+    let rowset = "urn:schemas-microsoft-com:xml-analysis:rowset";
+    string(&mut attrs, 0x11, rowset);
+    attrs.extend([0xf5, 0xf8, 10, 0xf6, 13]);
+    string(&mut attrs, 0x11, "rs:xmlDocument");
+    attrs.push(0xf5);
+    data.splice(cell..cell + 2, attrs);
+    let reply = sx_read(&data).unwrap();
+    let Value::Xml(doc) = &reply.rowsets[0].rows[0][0] else {
+        panic!()
+    };
+    assert!(doc.contains(r#"xsi:type="rs:xmlDocument""#));
+    assert!(doc.contains(&format!(r#"xmlns:rs="{rowset}""#)));
+}
+
+#[test]
 fn xml_cell_root_keeps_implicit_attribute_bindings() {
     let mut value = Vec::new();
     for name in ["http://www.w3.org/2001/XMLSchema-instance", "xsi", "nil"] {
@@ -23,7 +51,7 @@ fn xml_cell_root_keeps_implicit_attribute_bindings() {
     assert_eq!(
         reply.rowsets[0].rows,
         [[Value::Xml(
-            r#"<n xsi:nil="false" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"></n>"#
+            r#"<n xsi:nil="false" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns="urn:schemas-microsoft-com:xml-analysis:rowset"></n>"#
                 .into()
         )]]
     );
@@ -56,7 +84,7 @@ fn child_namespace_declaration_can_be_defined_before_embedded_mode() {
     value.extend([0xf5, 0xf7]);
     let reply = sx_read(&sx_sample(true, "xmlDocument", &value)).unwrap();
     assert_eq!(reply.rowsets[0].rows, [[Value::Xml(
-        r#"<n><xsd:element xmlns:p="urn:p" xmlns:xsd="http://www.w3.org/2001/XMLSchema"></xsd:element></n>"#.into()
+        r#"<n xmlns="urn:schemas-microsoft-com:xml-analysis:rowset"><xsd:element xmlns:p="urn:p" xmlns:xsd="http://www.w3.org/2001/XMLSchema"></xsd:element></n>"#.into()
     )]]);
     value[declaration + 1] = 4; // XSD is not a namespace declaration URI.
     assert!(matches!(

@@ -118,7 +118,8 @@ impl ConnectOptions {
     /// Sets how long one call may wait, in total, before sending a request to the service again.
     /// The limit includes discovery, redirects, token renewal and the XMLA exchange.
     /// Zero turns off retries and rediscovery. A refused capacity token (HTTP 401) can
-    /// still be replaced once without waiting, except for cancel and session teardown.
+    /// still be replaced once without waiting, except for cancel, session teardown,
+    /// trace subscription and automatic trace cleanup.
     ///
     /// The driver tries again when the service is throttling, when it can't be reached, and when a
     /// connection drops. If the service asks for a longer wait than this, the call fails at once

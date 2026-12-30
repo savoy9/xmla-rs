@@ -358,8 +358,6 @@ impl<R: Read> Reader<R> {
     fn bind(&mut self, id: usize, scope: usize, used: &[usize], event: &mut String) -> Result<()> {
         // MS-BINXML 2.1.7 permits implicit declarations. Within one element,
         // explicit and implicit bindings must agree, regardless of attribute order.
-        // Bind attributes first: an XML cell's own tag loses its prefix when copied,
-        // but its attributes keep theirs, even if they share the tag's prefix.
         for (i, attr) in used.iter().map(|&i| (i, true)).chain([(id, false)]) {
             let n = &self.qnames[i];
             if n.local == 0 || (attr && n.prefix == 0) {
@@ -433,6 +431,35 @@ impl<R: Read> Reader<R> {
                 _ => uri != ROWSET && uri != XSD,
             },
         }
+    }
+
+    pub(super) fn inherit_namespaces(&mut self, root: &mut BytesStart<'_>) -> Result<()> {
+        // QName-valued attributes may reference prefixes absent from element names.
+        let mut seen = std::collections::HashSet::new();
+        for attr in root.attributes().flatten() {
+            let key = attr.key.as_ref();
+            if key == "xmlns" {
+                seen.insert(String::new());
+            } else if let Some(prefix) = key.strip_prefix("xmlns:") {
+                seen.insert(prefix.to_owned());
+            }
+        }
+        let before = root.len();
+        for (prefix, uri) in self.bindings.iter().rev() {
+            if !seen.insert(prefix.clone()) {
+                continue;
+            }
+            let key = if prefix.is_empty() {
+                "xmlns".to_owned()
+            } else {
+                format!("xmlns:{prefix}")
+            };
+            root.push_attribute((key.as_str(), uri.as_str()));
+            if root.len() > MAX_BYTES {
+                return Err(bad("oversize XML cell"));
+            }
+        }
+        self.charge(root.len() - before)
     }
 
     fn resolve(&self, prefix: &str) -> Option<&str> {

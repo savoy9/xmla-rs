@@ -67,15 +67,14 @@ impl ViewAs {
             // ActAs and dynamic security can append the session user. Counting that
             // suffix as a role could hide the engine dropping an unknown role.
             if let Some(list) = actual
-                && let Some((names, suffix)) = list.rsplit_once(',')
-                && Some(suffix) == user
+                && list.rsplit(',').next() == user
             {
                 if same_roles(roles, list) {
                     return Err(Error::SignIn(
                         "ambiguous catalog roles: the last name matches the session user".into(),
                     ));
                 }
-                actual = Some(names);
+                actual = list.rsplit_once(',').map(|(names, _)| names);
             }
             if catalogs.single_text("CATALOG_NAME") != Some(catalog)
                 || !actual.is_some_and(|list| same_roles(roles, list))
@@ -162,24 +161,27 @@ mod tests {
 
     #[test]
     fn a_username_suffix_alone_cannot_confirm_a_same_named_role() {
-        let options = ConnectOptions::default().roles(["Limited", "caller@example.invalid"]);
-        let connect = |roles| {
+        let connect = |roles, options: &ConnectOptions| {
             let route = Arc::new(Catalog {
                 roles,
                 reply: String::new(),
             });
-            Connection::open(
-                route,
-                Some("Model".into()),
-                &options,
-                Retrier::new(&options),
-            )
+            Connection::open(route, Some("Model".into()), options, Retrier::new(options))
         };
         assert!(matches!(
-            connect("Limited,caller@example.invalid"),
+            connect("caller@example.invalid", &ConnectOptions::default().roles(["caller@example.invalid"])),
             Err(Error::SignIn(why)) if why.contains("ambiguous")
         ));
-        connect("Limited,caller@example.invalid,caller@example.invalid").unwrap();
-        connect("caller@example.invalid,Limited").unwrap();
+        let options = ConnectOptions::default().roles(["Limited", "caller@example.invalid"]);
+        assert!(matches!(
+            connect("Limited,caller@example.invalid", &options),
+            Err(Error::SignIn(why)) if why.contains("ambiguous")
+        ));
+        connect(
+            "Limited,caller@example.invalid,caller@example.invalid",
+            &options,
+        )
+        .unwrap();
+        connect("caller@example.invalid,Limited", &options).unwrap();
     }
 }

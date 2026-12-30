@@ -24,11 +24,37 @@ fn stream(xml: &str) -> ArrowStream<'_> {
 fn review_float_rounds_declared_and_variant_values() {
     let result = read(&execute(&root(
         &[r#"name="f" type="xsd:float""#, r#"name="v""#],
-        r#"<row><f>0.1</f><v xsi:type="xsd:float">0.1</v></row>"#,
+        r#"<row><f>0.1</f><v xsi:type="xsd:float">0.1</v></row>
+        <row><f>1e-46</f><v xsi:type="xsd:float">-1e-46</v></row>"#,
     )))
     .unwrap();
     let batch = &result.rowsets[0].batches[0];
     let expected = f64::from(0.1_f32);
+    assert_eq!(
+        batch
+            .column(0)
+            .as_primitive::<Float64Type>()
+            .value(1)
+            .to_bits(),
+        0
+    );
+    assert_eq!(
+        batch
+            .column(1)
+            .as_union()
+            .value(1)
+            .as_primitive::<Float64Type>()
+            .value(0)
+            .to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    assert!(
+        read(&execute(&root(
+            &[r#"name="d" type="xsd:double""#],
+            "<row><d>1e-400</d></row>"
+        )))
+        .is_err()
+    );
     assert_eq!(
         batch.column(0).as_primitive::<Float64Type>().value(0),
         expected

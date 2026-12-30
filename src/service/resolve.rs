@@ -74,8 +74,13 @@ pub(super) fn resolve(
         _ => (workspace, None),
     };
     let mut matches = list.iter().filter(|w| {
-        text(w, "name").is_some_and(|n| same_name(n, name))
-            && id.is_none_or(|id| text(w, "id").is_some_and(|s| s.eq_ignore_ascii_case(id)))
+        text(w, "name").is_some_and(|n| {
+            same_name(n, workspace)
+                || (same_name(n, name)
+                    && id.is_some_and(|id| {
+                        text(w, "id").is_some_and(|s| s.eq_ignore_ascii_case(id))
+                    }))
+        })
     });
     let found = matches
         .next()
@@ -290,6 +295,20 @@ mod tests {
         let address = format!("Sales Team - {}", id.to_uppercase());
         let (endpoint, _) = resolve(&script, &address, "Model", &token).unwrap();
         assert_eq!(endpoint.token_request["workspaceObjectId"], id);
+        let literal = json!({"name":address,"id":"literal","capacityObjectId":"c",
+            "capacityUri":"pbidedicated://region.pbidedicated.windows.net/server"});
+        let script = Script::new(vec![
+            ok(json!([literal])),
+            ok(json!({"Token":"t"})),
+            cluster("node.pbidedicated.windows.net"),
+        ]);
+        let (endpoint, _) = resolve(&script, &address, "Model", &token).unwrap();
+        assert_eq!(endpoint.token_request["workspaceObjectId"], "literal");
+        let both = Script::new(vec![ok(json!([literal, {"name":"Sales Team","id":id}]))]);
+        assert!(matches!(
+            resolve(&both, &address, "Model", &token),
+            Err(Error::InvalidInput(_))
+        ));
         let wrong_id = format!("Sales Team - {}", uuid::Uuid::nil());
         assert!(matches!(
             resolve(&Script::new(vec![list()]), &wrong_id, "Model", &token),

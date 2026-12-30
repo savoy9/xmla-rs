@@ -119,7 +119,7 @@ impl Rest for UreqRest<'_> {
     fn call(&self, call: &RestCall<'_>) -> Result<RestReply> {
         let mut attempts = self.attempts.nested(self.attempts.repeat());
         loop {
-            check_cancelled(&attempts)?;
+            attempts.check_cancelled()?;
             match self.try_once(call) {
                 Ok(reply) => return Ok(reply),
                 Err(e) => attempts.after(e)?,
@@ -247,7 +247,7 @@ impl HttpRoute {
 
 impl Route for HttpRoute {
     fn open(&self) -> Result<Box<dyn Transport>> {
-        Ok(self.transport(self.0.agent.clone()))
+        Ok(self.transport(self.0.agent.clone(), false))
     }
 
     fn open_subscription(
@@ -259,15 +259,16 @@ impl Route for HttpRoute {
         let agent = streaming_agent(timeout);
         let handle = agent.clone();
         interrupt.register(move || handle.shutdown())?;
-        Ok(self.transport(agent))
+        Ok(self.transport(agent, true))
     }
 }
 
 impl HttpRoute {
-    fn transport(&self, agent: Agent) -> Box<dyn Transport> {
+    fn transport(&self, agent: Agent, subscription: bool) -> Box<dyn Transport> {
         Box::new(HttpTransport {
             service: self.0.clone(),
             agent,
+            subscription,
             reply: None,
             routing_hint: None,
         })
@@ -376,6 +377,7 @@ impl Service {
 struct HttpTransport {
     service: Arc<Service>,
     agent: Agent,
+    subscription: bool,
     reply: Option<Response<Body>>,
     // ADOMD.NET echoes this opaque response header. Keep it off other sessions,
     // including the separate transports used for traces and cancellation.
@@ -396,9 +398,15 @@ impl Transport for HttpTransport {
     ) -> Result<()> {
         self.reply = None;
         let service = &*self.service;
-        check_cancelled(attempts)?;
-        let used = service.authorization(attempts);
-        check_cancelled(attempts)?;
+        attempts.check_cancelled()?;
+        // Create just authenticated. Subscribe must not block the worker on a
+        // token callback or a REST request outside its interruptible agent.
+        let used = if self.subscription {
+            service.access().authorization.clone()
+        } else {
+            service.authorization(attempts)
+        };
+        attempts.check_cancelled()?;
         let post = |authorization: &str| {
             service.post(
                 &self.agent,
@@ -410,7 +418,9 @@ impl Transport for HttpTransport {
         };
         let reply = match post(&used) {
             Err(cause @ Error::Http { status: 401, .. })
-                if attempts.repeat() != Repeat::Never && !attempts.is_cancelled() =>
+                if !self.subscription
+                    && attempts.repeat() != Repeat::Never
+                    && !attempts.is_cancelled() =>
             {
                 // Another transport may have renewed it in the meantime.
                 let current = service.access().authorization.clone();
@@ -449,17 +459,6 @@ impl Transport for HttpTransport {
             NetworkReader(reply.into_body().into_reader()),
         ))
     }
-}
-
-fn check_cancelled(attempts: &Attempts<'_>) -> Result<()> {
-    if attempts.is_cancelled() {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "request cancelled before sending",
-        )
-        .into());
-    }
-    Ok(())
 }
 
 fn reply_encoding(reply: &Response<Body>) -> Result<Encoding> {
@@ -1487,6 +1486,74 @@ mod tests {
                 assert_eq!(reply.body_mut().read_to_string().unwrap(), "x");
             }
         }
+    }
+
+    #[test]
+    fn trace_startup_shares_one_retry_budget() {
+        use crate::trace::EventClass::QueryBegin;
+        let columns: String = [0, 39, 46, 47]
+            .iter()
+            .map(|id| format!("<EVENTCOLUMN><ID>{id}</ID></EVENTCOLUMN>"))
+            .collect();
+        let catalog = format!(
+            r#"<root><schema><complexType name="row"><element name="events" type="string"/>
+            </complexType></schema><row><events><![CDATA[<EVENT><ID>{}</ID>{columns}</EVENT>]]></events></row></root>"#,
+            QueryBegin as u32
+        );
+        for throttle_create in [true, false] {
+            let mut replies = vec![xml(EMPTY), Reply(429, JSON, vec![]), xml(&catalog)];
+            if !throttle_create {
+                replies.push(xml(EMPTY));
+            }
+            replies.extend([Reply(429, JSON, vec![]), xml(EMPTY)]);
+            let fake = Fake::with(
+                replies,
+                ConnectOptions::default().retry_time(Duration::from_secs(1)),
+                |_| unreachable!(),
+            );
+            let mut connection = fake.connect().unwrap();
+            assert!(matches!(
+                connection.start_trace(&[QueryBegin]),
+                Err(Error::Http { status: 429, .. })
+            ));
+            assert_eq!(fake.retries().len(), 1);
+            assert!(
+                fake.received
+                    .try_iter()
+                    .last()
+                    .unwrap()
+                    .1
+                    .contains("<Delete ")
+            );
+        }
+    }
+
+    #[test]
+    fn subscribe_does_not_call_the_token_provider() {
+        use crate::soap::{Context, Session};
+        let fake = Fake::with(
+            vec![Reply(401, JSON, vec![])],
+            ConnectOptions::default(),
+            |_| panic!("renewal can block the subscriber"),
+        );
+        fake.route.0.access().renew_at = Some(SystemTime::UNIX_EPOCH);
+        let interrupt = Interrupt::default();
+        let mut transport = fake
+            .route
+            .open_subscription(Duration::from_secs(3), &interrupt)
+            .unwrap();
+        let request = Context {
+            catalog: None,
+            options: fake.options.clone(),
+            act_as: false,
+        }
+        .execute(Session::Stateless, "<Subscribe/>");
+        let attempts = fake.route.0.retrier.start(Repeat::IfNotRun);
+        assert!(matches!(
+            transport.send_with(&request, &attempts, true),
+            Err(Error::Http { status: 401, .. })
+        ));
+        assert_eq!(fake.authorizations(), ["old"]);
     }
 
     #[test]

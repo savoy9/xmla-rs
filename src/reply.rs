@@ -375,20 +375,21 @@ impl<R: Read> Xml<R> {
         }
     }
 
-    /// Copies the element just started, through its end tag. The copy has no prefix on its own name,
-    /// because the prefix can be declared outside it.
+    /// Copies the element just started, including its inherited namespace bindings.
     fn outer_xml(&mut self, start: &BytesStart<'_>) -> Result<String> {
         let binary = matches!(self, Self::Binary(_));
         if let Self::Binary(reader) = self {
             reader.embedded = true;
         }
-        let name = start.local_name().as_ref().to_owned();
+        let name = start.name().as_ref().to_owned();
         let mut out = Writer::new(Vec::new());
         let mut outer = BytesStart::new(&name);
         for a in start.attributes() {
             outer.push_attribute(a.map_err(|_| protocol("a malformed attribute"))?);
         }
-        if let Self::Text { reader, .. } = self {
+        if let Self::Binary(reader) = self {
+            reader.inherit_namespaces(&mut outer)?;
+        } else if let Self::Text { reader, .. } = self {
             for (prefix, uri) in reader.resolver().bindings() {
                 let key = match prefix {
                     PrefixDeclaration::Default => "xmlns".to_owned(),
