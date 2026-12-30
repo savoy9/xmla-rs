@@ -711,9 +711,15 @@ impl Dispatch {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wait_for_cancels(&self) -> std::sync::MutexGuard<'_, DispatchState> {
+    fn wait_for_cancels(
+        &self,
+        activity: Option<ActivityId>,
+    ) -> std::sync::MutexGuard<'_, DispatchState> {
         self.idle
-            .wait_while(self.lock(), |state| state.pending != 0)
+            .wait_while(self.lock(), |state| {
+                state.pending != 0
+                    && !matches!(state.prepared, Some((id, true)) if Some(id) == activity)
+            })
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -741,15 +747,20 @@ impl Canceller {
         startup: Option<&trace::Registration>,
     ) -> Result<Rowset> {
         let attempts = retrier.start(Repeat::Always).until(Some(deadline));
-        let (pending, _) = self
-            .dispatch
-            .idle
-            .wait_timeout_while(
-                self.dispatch.lock(),
-                deadline.saturating_duration_since(Instant::now()),
-                |state| state.pending != 0,
-            )
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut pending = self.dispatch.lock();
+        while pending.pending != 0 {
+            let mut wait = deadline.saturating_duration_since(Instant::now());
+            if let Some(owner) = startup {
+                owner.check_cancelled()?;
+                wait = owner.wait_step(wait);
+            }
+            attempts.check_cancelled()?;
+            (pending, _) = self
+                .dispatch
+                .idle
+                .wait_timeout(pending, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
         pending.check_session()?;
         drop(pending);
         if let Some(owner) = startup {
@@ -764,8 +775,7 @@ impl Canceller {
     fn start(&self, repeat: Repeat, activity: Option<ActivityId>) -> Result<Attempts<'_>> {
         // Snapshot the generation only after any session-wide Cancel finishes.
         // Release before I/O so the new request itself remains cancellable.
-        let mut state = self.dispatch.wait_for_cancels();
-        state.check_session()?;
+        let mut state = self.dispatch.wait_for_cancels(activity);
         // Consume the reservation and register the request under the same lock
         // as cancel_if: a cancel sees one side or the other, never a gap.
         if let Some((_, true)) = state.prepared.take_if(|(id, _)| Some(*id) == activity) {
@@ -775,13 +785,14 @@ impl Canceller {
             )
             .into());
         }
+        state.check_session()?;
         state.activity = activity;
         state.reply_started = false;
         Ok(self.retrier.start(repeat))
     }
 
     fn end_session(&self) -> Attempts<'_> {
-        let mut state = self.dispatch.wait_for_cancels();
+        let mut state = self.dispatch.wait_for_cancels(None);
         state.activity = None;
         self.retrier.start(Repeat::Never)
     }
@@ -821,6 +832,7 @@ impl Canceller {
             && Some(*id) == activity
         {
             *cancelled = true;
+            self.dispatch.idle.notify_all();
             return Ok(());
         }
         if activity.is_some() && activity != state.activity {
@@ -1129,6 +1141,10 @@ mod tests {
         );
         assert!(matches!(connection.query("next"), Err(Error::Io(e))
             if e.kind() == std::io::ErrorKind::ConnectionAborted));
+        assert!(
+            matches!(connection.delete_trace_until("abandoned", Instant::now() + std::time::Duration::from_secs(5)),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted)
+        );
     }
 
     #[test]

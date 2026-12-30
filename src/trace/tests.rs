@@ -365,6 +365,64 @@ fn only_a_definite_create_refusal_disarms_cleanup() {
 }
 
 #[test]
+fn queued_session_cancel_does_not_hold_cancelled_work() {
+    let recording = Recording {
+        block: Some("<Cancel "),
+        ..Default::default()
+    };
+    let mut connection = recording.connect();
+    let cancel = connection.canceller();
+    let session = cancel.clone();
+    let worker = thread::spawn(move || session.cancel());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while recording.commands.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let signal = TraceCancellation::default();
+    let (tx, rx) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        let start = scope.spawn(|| {
+            connection.start_trace_with_id_cancellable_until(
+                &[QueryBegin],
+                deadline,
+                &signal,
+                move |_| {
+                    drop(tx);
+                    panic!("cancelled before discovery")
+                },
+            )
+        });
+        while Arc::strong_count(&signal.0) == 1 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        signal.cancel();
+        assert!(matches!(
+            start.join().unwrap(),
+            Err(Error::TraceCancelled { trace_id: None })
+        ));
+    });
+    // The worker must release the captured callback before the session Cancel returns.
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(1)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    let id = ActivityId::new_v4();
+    let _pending = connection.prepare_activity(id).unwrap();
+    cancel.cancel_activity(id).unwrap();
+    assert!(
+        matches!(connection.query_with_activity("q", id), Err(Error::Io(e))
+        if e.kind() == std::io::ErrorKind::Interrupted)
+    );
+    drop(connection);
+    drop(cancel);
+    recording.release_and_wait();
+    worker.join().unwrap().unwrap();
+    assert_eq!(recording.commands.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn queued_cancels_count_against_both_management_deadlines() {
     let recording = Recording {
         block: Some("<Cancel "),

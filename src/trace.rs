@@ -121,6 +121,14 @@ enum Creation {
 }
 
 impl Registration {
+    pub(crate) fn wait_step(&self, remaining: Duration) -> Duration {
+        if self.cancellation.is_some() {
+            remaining.min(CANCEL_POLL)
+        } else {
+            remaining
+        }
+    }
+
     fn cancelled(&self) -> bool {
         self.cancellation
             .as_ref()
@@ -285,10 +293,9 @@ impl Trace {
         let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
         loop {
             trace.registration.check_cancelled()?;
-            let mut wait = until.saturating_duration_since(Instant::now());
-            if trace.registration.cancellation.is_some() {
-                wait = wait.min(CANCEL_POLL);
-            }
+            let wait = trace
+                .registration
+                .wait_step(until.saturating_duration_since(Instant::now()));
             match trace.poll(wait)? {
                 Some(Message::Ready) => return Ok(trace),
                 Some(Message::Event(_)) => {

@@ -274,8 +274,9 @@ Power BI's Cancel targets the session. The driver skips a stale ID, and
 the next request waits for queued cancels. Until the stream opens,
 Cancel may arrive before the query. The driver reports `ConnectionAborted`
 even if that Cancel was acknowledged. After this race or a lost Cancel reply,
-drop the stream, call `close()` and reconnect: other session requests are
-rejected. Otherwise drop the stream and reuse the session unless
+drop the stream, call `close()` and reconnect: only `close()` remains
+usable. Use a fresh connection for `delete_trace_until` too. Otherwise
+drop the stream and reuse the session unless
 `is_session_lost()` reports otherwise. With plain `cancel()`, disarm and
 join the timer before reuse: it targets whatever is running when called.
 

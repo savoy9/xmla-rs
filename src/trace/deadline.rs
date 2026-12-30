@@ -1,4 +1,4 @@
-use super::{CANCEL_POLL, Error, Instant, Registration, Repeat, Result, Trace, mpsc, thread};
+use super::{Error, Instant, Registration, Repeat, Result, Trace, mpsc, thread};
 
 // Opening a socket, renewing a token and joining a subscriber can all block
 // outside a transport timeout. Only the worker owns that work. A rendezvous
@@ -17,7 +17,6 @@ pub(crate) fn run_until_or_cancel<T: Send + 'static>(
     startup: Option<&Registration>,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    let startup = startup.filter(|owner| owner.cancellation.is_some());
     if let Some(owner) = startup {
         owner.check_cancelled()?;
     }
@@ -37,7 +36,7 @@ pub(crate) fn run_until_or_cancel<T: Send + 'static>(
                 owner.retrier.cancel();
                 return Err(error);
             }
-            wait = wait.min(CANCEL_POLL);
+            wait = owner.wait_step(wait);
         }
         match rx.recv_timeout(wait) {
             Ok(result) => return result,
