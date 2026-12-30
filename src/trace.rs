@@ -37,7 +37,7 @@
 //! and [`Connection::delete_trace`](crate::Connection::delete_trace) for abandoned traces.
 
 mod deadline;
-pub(crate) use deadline::run_until;
+pub(crate) use deadline::{run_until, run_until_or_cancel};
 mod event;
 mod metadata;
 #[cfg(test)]
@@ -66,6 +66,24 @@ use std::{
 
 const PREFIX: &str = "xmla-rs-";
 const LIFETIME: Duration = Duration::from_secs(300);
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+
+/// One-way signal for interrupting trace startup. Clone it for another thread.
+/// Cancelling after startup does not stop an active subscription.
+#[derive(Clone, Default)]
+pub struct TraceCancellation(Arc<AtomicBool>);
+
+impl TraceCancellation {
+    /// Cancels current and future starts using this signal.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether [`Self::cancel`] has been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
 
 pub(crate) fn delete(
     route: &dyn Route,
@@ -89,17 +107,61 @@ pub(crate) struct Registration {
     route: Arc<dyn Route>,
     context: Context,
     removing: Mutex<()>,
-    may_exist: AtomicBool,
+    creation: Mutex<Creation>,
+    cancellation: Option<TraceCancellation>,
     interrupt: Interrupt,
     retrier: Arc<Retrier>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Creation {
+    NotCreated,
+    MayExist,
+    Deleted,
+}
+
 impl Registration {
+    pub(crate) fn wait_step(&self, remaining: Duration) -> Duration {
+        if self.cancellation.is_some() {
+            remaining.min(CANCEL_POLL)
+        } else {
+            remaining
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancellation
+            .as_ref()
+            .is_some_and(TraceCancellation::is_cancelled)
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if self.cancelled() {
+            // Report even a racing successful cleanup: cancellation after
+            // dispatch always identifies the command the caller must reconcile.
+            return Err(Error::TraceCancelled {
+                trace_id: (*self.creation.lock().unwrap() != Creation::NotCreated)
+                    .then(|| self.id.clone()),
+            });
+        }
+        Ok(())
+    }
+
+    fn begin_create(&self, attempts: &Attempts<'_>) -> Result<()> {
+        // A caller returning without an ID cannot race a later Create. Never
+        // hold this lock across a callback, network operation or cleanup.
+        let mut state = self.creation.lock().unwrap();
+        if self.cancelled() {
+            return Err(Error::TraceCancelled { trace_id: None });
+        }
+        attempts.check_cancelled()?;
+        *state = Creation::MayExist;
+        Ok(())
+    }
+
     pub(crate) fn deadline_error(&self) -> Error {
         Error::TraceDeadline {
-            trace_id: self
-                .may_exist
-                .load(Ordering::SeqCst)
+            trace_id: (*self.creation.lock().unwrap() == Creation::MayExist)
                 .then(|| self.id.clone()),
         }
     }
@@ -108,13 +170,15 @@ impl Registration {
         route: Arc<dyn Route>,
         retrier: Arc<Retrier>,
         context: &Context,
+        cancellation: Option<TraceCancellation>,
     ) -> Arc<Self> {
         Arc::new(Self {
             id: format!("{PREFIX}{}", ActivityId::new_v4()),
             route,
             context: context.clone(),
             removing: Mutex::default(),
-            may_exist: AtomicBool::new(false),
+            creation: Mutex::new(Creation::NotCreated),
+            cancellation,
             interrupt: Interrupt::default(),
             retrier,
         })
@@ -127,12 +191,12 @@ impl Registration {
             .removing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.may_exist.load(Ordering::SeqCst) {
+        if *self.creation.lock().unwrap() == Creation::MayExist {
             let retrier = Retrier::new(&self.context.options);
             let attempts = retrier.start(repeat).until(deadline);
             attempts.check_cancelled()?;
             delete(&*self.route, &self.context, &self.id, attempts)?;
-            self.may_exist.store(false, Ordering::SeqCst);
+            *self.creation.lock().unwrap() = Creation::Deleted;
         }
         Ok(())
     }
@@ -180,14 +244,15 @@ impl Trace {
             classes,
             catalog,
             |id| {
+                registration.check_cancelled()?;
                 attempts.check_cancelled()?;
                 before_create(id)
             },
         )?;
+        registration.check_cancelled()?;
         attempts.check_cancelled()?;
         let request = context.execute(Session::Stateless, &create);
         let mut transport = registration.route.open()?;
-        attempts.check_cancelled()?;
         let (tx, events) = mpsc::sync_channel(4096);
         // Arm cleanup before Create: even a lost reply can leave a server object.
         let mut trace = Self {
@@ -198,9 +263,19 @@ impl Trace {
             cleanup_on_drop: true,
             paused: None,
         };
-        registration.may_exist.store(true, Ordering::SeqCst);
-        exchange(&mut *transport, &request, attempts)?;
+        registration.begin_create(&attempts)?;
+        // Only this single-command exchange can prove refusal. IfNotRun
+        // forbids retrying a Create whose outcome was uncertain.
+        match exchange(&mut *transport, &request, attempts) {
+            Err(Error::Server(e)) if e.create_refused() => {
+                *registration.creation.lock().unwrap() = Creation::NotCreated;
+                return Err(Error::TraceCreateRefused(e));
+            }
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
         drop(transport);
+        registration.check_cancelled()?;
         let selected = classes.to_vec();
         // Return the terminal error through join: sending it on a full channel
         // would block the worker while stop waits for it to exit.
@@ -215,12 +290,22 @@ impl Trace {
                 result
             })?;
         trace.worker = Some(worker);
-        let wait = deadline.map_or(Duration::from_secs(30), |at| {
-            at.saturating_duration_since(Instant::now())
-        });
-        match trace.receive(wait)? {
-            Message::Ready => Ok(trace),
-            Message::Event(_) => Err(Error::Protocol("event before Subscribe schema".into())),
+        let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+        loop {
+            trace.registration.check_cancelled()?;
+            let wait = trace
+                .registration
+                .wait_step(until.saturating_duration_since(Instant::now()));
+            match trace.poll(wait)? {
+                Some(Message::Ready) => return Ok(trace),
+                Some(Message::Event(_)) => {
+                    return Err(Error::Protocol("event before Subscribe schema".into()));
+                }
+                None if Instant::now() >= until => {
+                    return Err(Error::IncompleteTrace("timed out waiting for an event"));
+                }
+                None => {}
+            }
         }
     }
 
@@ -336,7 +421,7 @@ impl Trace {
                 return Ok(None);
             };
             let wait = if cancelled.is_some() {
-                wait.min(Duration::from_millis(10))
+                wait.min(CANCEL_POLL)
             } else {
                 wait
             };
@@ -460,6 +545,7 @@ fn subscribe(
     );
     let request = context.execute(Session::Stateless, &xml);
     let attempts = registration.retrier.start(Repeat::IfNotRun).until(deadline);
+    registration.check_cancelled()?;
     attempts.check_cancelled()?;
     let mut transport = registration
         .route

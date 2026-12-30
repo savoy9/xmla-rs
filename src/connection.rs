@@ -6,7 +6,7 @@ use crate::{
     service,
     soap::{Context, ENGINE, Request, Session, escape},
     tmschema::MetadataRow,
-    trace::{self, ActivityId, EventClass, Trace, TraceInfo},
+    trace::{self, ActivityId, EventClass, Trace, TraceCancellation, TraceInfo},
     transport::{Route, Transport, exchange, stream},
 };
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -150,6 +150,29 @@ impl Connection {
             self.query_repeat(),
             None,
         )
+    }
+
+    /// Makes a fresh activity ID cancellable before its query starts. Keep the
+    /// guard alive until the query returns or its stream opens. Arm the activity
+    /// **before** exposing the ID to the cancelling thread.
+    ///
+    /// Only one activity can be prepared at a time. Other queries neither
+    /// consume the preparation nor inherit its cancellation. Dropping an unused
+    /// guard releases the slot, including any cancellation.
+    pub fn prepare_activity(&self, id: ActivityId) -> Result<PendingActivity> {
+        let dispatch = &self.canceller.dispatch;
+        let mut state = dispatch.lock();
+        state.check_session()?;
+        if state.prepared.is_some() || state.activity == Some(id) {
+            return Err(Error::InvalidInput(
+                "an activity is already prepared or the ID is still active".into(),
+            ));
+        }
+        state.prepared = Some((id, false));
+        Ok(PendingActivity {
+            dispatch: dispatch.clone(),
+            id,
+        })
     }
 
     /// Runs a query with a caller-chosen activity ID for [`Trace::query_events`].
@@ -418,22 +441,64 @@ impl Connection {
         deadline: Instant,
         before_create: impl FnOnce(&str) -> Result<()> + Send + 'static,
     ) -> Result<Trace> {
+        self.start_trace_bounded(classes, deadline, None, before_create)
+    }
+
+    /// Like [`Self::start_trace_until`], but also checks a one-way cancellation
+    /// signal during discovery, before Create and while waiting for Subscribe.
+    /// A racing completed start can win. Stop a returned trace explicitly.
+    pub fn start_trace_cancellable_until(
+        &mut self,
+        classes: &[EventClass],
+        deadline: Instant,
+        cancel: &TraceCancellation,
+    ) -> Result<Trace> {
+        self.start_trace_with_id_cancellable_until(classes, deadline, cancel, |_| Ok(()))
+    }
+
+    /// Like [`Self::start_trace_with_id_until`] with cancellation. If
+    /// [`Error::TraceCancelled`] carries an ID, keep the ownership record:
+    /// Create may still finish and cleanup is best effort. The callback can
+    /// outlive cancellation, but cannot start a late Create.
+    pub fn start_trace_with_id_cancellable_until(
+        &mut self,
+        classes: &[EventClass],
+        deadline: Instant,
+        cancel: &TraceCancellation,
+        before_create: impl FnOnce(&str) -> Result<()> + Send + 'static,
+    ) -> Result<Trace> {
+        self.start_trace_bounded(classes, deadline, Some(cancel.clone()), before_create)
+    }
+
+    fn start_trace_bounded(
+        &mut self,
+        classes: &[EventClass],
+        deadline: Instant,
+        cancellation: Option<TraceCancellation>,
+        before_create: impl FnOnce(&str) -> Result<()> + Send + 'static,
+    ) -> Result<Trace> {
         self.check_trace_access()?;
         let target = self.canceller();
         let retrier = Retrier::new(&self.context.options);
-        let registration =
-            trace::Registration::new(target.route.clone(), retrier.clone(), &self.context);
+        let registration = trace::Registration::new(
+            target.route.clone(),
+            retrier.clone(),
+            &self.context,
+            cancellation,
+        );
         let owner = registration.clone();
         let classes = classes.to_vec();
-        trace::run_until(
+        trace::run_until_or_cancel(
             deadline,
             || owner.deadline_error(),
+            Some(&owner),
             move || {
                 let _budget = retrier.share_budget();
                 let catalog = target.trace_discover(
                     &DiscoverRequest::new("DISCOVER_TRACE_EVENT_CATEGORIES"),
                     &retrier,
                     deadline,
+                    Some(&registration),
                 )?;
                 Trace::start(
                     registration,
@@ -468,6 +533,7 @@ impl Connection {
                 self.canceller.route.clone(),
                 budget.independent_retrier(),
                 &self.context,
+                None,
             ),
             &self.canceller.session,
             classes,
@@ -514,7 +580,8 @@ impl Connection {
             move || {
                 let retrier = Retrier::new(&target.context.options);
                 let _budget = retrier.share_budget();
-                let metadata = target.trace_discover(&trace_metadata(), &retrier, deadline)?;
+                let metadata =
+                    target.trace_discover(&trace_metadata(), &retrier, deadline, None)?;
                 check_abandoned_id(&trace::list(metadata)?, &owned)?;
                 let attempts = retrier.start(Repeat::IfNotRun).until(Some(deadline));
                 attempts.check_cancelled()?;
@@ -604,9 +671,39 @@ struct Dispatch {
 #[derive(Default)]
 struct DispatchState {
     pending: usize,
+    prepared: Option<(ActivityId, bool)>,
     activity: Option<ActivityId>,
     reply_started: bool,
     uncertain_cancel: bool,
+}
+
+impl DispatchState {
+    fn check_session(&self) -> Result<()> {
+        if self.uncertain_cancel {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "activity cancellation was not confirmed; open a new session",
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+/// Keeps a [`Connection::prepare_activity`] reservation until dispatch or drop.
+#[must_use = "dropping the guard disarms pre-dispatch cancellation"]
+pub struct PendingActivity {
+    dispatch: Arc<Dispatch>,
+    id: ActivityId,
+}
+
+impl Drop for PendingActivity {
+    fn drop(&mut self) {
+        self.dispatch
+            .lock()
+            .prepared
+            .take_if(|(id, _)| *id == self.id);
+    }
 }
 
 impl Dispatch {
@@ -614,9 +711,15 @@ impl Dispatch {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wait_for_cancels(&self) -> std::sync::MutexGuard<'_, DispatchState> {
+    fn wait_for_cancels(
+        &self,
+        activity: Option<ActivityId>,
+    ) -> std::sync::MutexGuard<'_, DispatchState> {
         self.idle
-            .wait_while(self.lock(), |state| state.pending != 0)
+            .wait_while(self.lock(), |state| {
+                state.pending != 0
+                    && !matches!(state.prepared, Some((id, true)) if Some(id) == activity)
+            })
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -641,18 +744,28 @@ impl Canceller {
         request: &DiscoverRequest,
         retrier: &Retrier,
         deadline: Instant,
+        startup: Option<&trace::Registration>,
     ) -> Result<Rowset> {
-        let (pending, _) = self
-            .dispatch
-            .idle
-            .wait_timeout_while(
-                self.dispatch.lock(),
-                deadline.saturating_duration_since(Instant::now()),
-                |state| state.pending != 0,
-            )
-            .unwrap_or_else(PoisonError::into_inner);
-        drop(pending);
         let attempts = retrier.start(Repeat::Always).until(Some(deadline));
+        let mut pending = self.dispatch.lock();
+        while pending.pending != 0 {
+            let mut wait = deadline.saturating_duration_since(Instant::now());
+            if let Some(owner) = startup {
+                owner.check_cancelled()?;
+                wait = owner.wait_step(wait);
+            }
+            attempts.check_cancelled()?;
+            (pending, _) = self
+                .dispatch
+                .idle
+                .wait_timeout(pending, wait)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        pending.check_session()?;
+        drop(pending);
+        if let Some(owner) = startup {
+            owner.check_cancelled()?;
+        }
         attempts.check_cancelled()?;
         let request = self.context.discover(Session::Stateless, request)?;
         let reply = exchange(&mut *self.route.open()?, &request, attempts)?;
@@ -662,21 +775,24 @@ impl Canceller {
     fn start(&self, repeat: Repeat, activity: Option<ActivityId>) -> Result<Attempts<'_>> {
         // Snapshot the generation only after any session-wide Cancel finishes.
         // Release before I/O so the new request itself remains cancellable.
-        let mut state = self.dispatch.wait_for_cancels();
-        if state.uncertain_cancel {
+        let mut state = self.dispatch.wait_for_cancels(activity);
+        // Consume the reservation and register the request under the same lock
+        // as cancel_if: a cancel sees one side or the other, never a gap.
+        if let Some((_, true)) = state.prepared.take_if(|(id, _)| Some(*id) == activity) {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::ConnectionAborted,
-                "activity cancellation was not confirmed; open a new session",
+                std::io::ErrorKind::Interrupted,
+                "activity cancelled before dispatch",
             )
             .into());
         }
+        state.check_session()?;
         state.activity = activity;
         state.reply_started = false;
         Ok(self.retrier.start(repeat))
     }
 
     fn end_session(&self) -> Attempts<'_> {
-        let mut state = self.dispatch.wait_for_cancels();
+        let mut state = self.dispatch.wait_for_cancels(None);
         state.activity = None;
         self.retrier.start(Repeat::Never)
     }
@@ -697,8 +813,9 @@ impl Canceller {
     }
 
     /// Sends a session Cancel only if the last request dispatched on this
-    /// connection has this activity ID. Use a fresh ID per query. A call
-    /// before dispatch or after a different request starts is a no-op.
+    /// connection has this activity ID. Use a fresh ID per query. For a
+    /// [`Connection::prepare_activity`] reservation, prevents dispatch instead;
+    /// the query returns [`std::io::ErrorKind::Interrupted`]. Other IDs are ignored.
     /// Before the stream opens, Cancel may reach the engine first. In that
     /// case even an acknowledged Cancel returns [`Error::Io`] with
     /// [`std::io::ErrorKind::ConnectionAborted`]. This includes cancellation
@@ -711,6 +828,13 @@ impl Canceller {
     fn cancel_if(&self, activity: Option<ActivityId>) -> Result<()> {
         // Count queued cancels too: a mutex alone can admit a query between two of them.
         let mut state = self.dispatch.lock();
+        if let Some((id, cancelled)) = &mut state.prepared
+            && Some(*id) == activity
+        {
+            *cancelled = true;
+            self.dispatch.idle.notify_all();
+            return Ok(());
+        }
         if activity.is_some() && activity != state.activity {
             return Ok(());
         }
@@ -940,6 +1064,51 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_before_registration_prevents_dispatch() {
+        struct NoSend;
+        impl Transport for NoSend {
+            fn send(&mut self, _: &Request) -> Result<()> {
+                panic!("cancelled query reached the transport")
+            }
+
+            fn reply(&mut self) -> Result<crate::transport::Body<'_>> {
+                unreachable!()
+            }
+        }
+        let options = ConnectOptions::default();
+        let route = Arc::new(Counted::default());
+        let mut connection =
+            Connection::open(route.clone(), None, &options, Retrier::new(&options)).unwrap();
+        let cancel = connection.canceller();
+        let id = ActivityId::new_v4();
+        let _guard = connection.prepare_activity(id).unwrap();
+        cancel.cancel_activity(id).unwrap();
+        assert!(connection.prepare_activity(ActivityId::new_v4()).is_err());
+        connection
+            .query_with_activity("other", ActivityId::new_v4())
+            .unwrap();
+        connection.transport = Box::new(NoSend);
+        assert!(matches!(connection.query_stream_with_activity("q", id),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted));
+        let id = ActivityId::new_v4();
+        let _guard = connection.prepare_activity(id).unwrap();
+        cancel.cancel_activity(id).unwrap();
+        assert!(matches!(connection.query_with_activity("q", id),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted));
+        #[cfg(feature = "arrow")]
+        {
+            let id = ActivityId::new_v4();
+            let _guard = connection.prepare_activity(id).unwrap();
+            cancel.cancel_activity(id).unwrap();
+            assert!(
+                matches!(connection.query_arrow_stream_with_activity("q", id),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+            );
+        }
+        assert_eq!(route.0.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn cancel_between_the_send_check_and_delivery_is_uncertain() {
         struct Overtaken(Canceller, ActivityId, Once);
         impl Transport for Overtaken {
@@ -963,10 +1132,19 @@ mod tests {
         )
         .unwrap();
         let id = ActivityId::new_v4();
+        let _guard = connection.prepare_activity(id).unwrap();
         connection.transport = Box::new(Overtaken(connection.canceller(), id, Once { reply: b"" }));
         drop(connection.query_stream_with_activity("q", id).unwrap());
+        assert!(
+            matches!(connection.start_trace_until(&[EventClass::QueryBegin], Instant::now() + std::time::Duration::from_secs(5)),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted)
+        );
         assert!(matches!(connection.query("next"), Err(Error::Io(e))
             if e.kind() == std::io::ErrorKind::ConnectionAborted));
+        assert!(
+            matches!(connection.delete_trace_until("abandoned", Instant::now() + std::time::Duration::from_secs(5)),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionAborted)
+        );
     }
 
     #[test]

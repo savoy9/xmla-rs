@@ -237,7 +237,7 @@ fn trace_remote() -> xmla_rs::Result<()> {
 #[test]
 #[ignore = "creates temporary traces on the configured service model"]
 fn trace_deadlines_remote() -> xmla_rs::Result<()> {
-    use xmla_rs::trace::{ActivityId, EventClass::*};
+    use xmla_rs::trace::{ActivityId, EventClass::*, TraceCancellation};
     let options = ConnectOptions::default()
         .application_name(ActivityId::new_v4().to_string())
         .timeout(Duration::from_secs(60));
@@ -249,12 +249,42 @@ fn trace_deadlines_remote() -> xmla_rs::Result<()> {
     let deadline = || Instant::now() + Duration::from_secs(60);
     let (tx, rx) = std::sync::mpsc::channel();
     let run = (|| -> xmla_rs::Result<()> {
-        let mut trace =
-            c.start_trace_with_id_until(&[QueryBegin, QueryEnd], deadline(), move |id| {
+        let cancelled = TraceCancellation::default();
+        let signal = cancelled.clone();
+        let saved = tx.clone();
+        let result = c.start_trace_with_id_cancellable_until(
+            &[QueryBegin],
+            deadline(),
+            &cancelled,
+            move |id| {
+                saved.send(id.to_owned()).unwrap();
+                signal.cancel();
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(Error::TraceCancelled { trace_id: None })
+        ));
+        let mut trace = c.start_trace_with_id_cancellable_until(
+            &[QueryBegin, QueryEnd],
+            deadline(),
+            &TraceCancellation::default(),
+            move |id| {
                 tx.send(id.to_owned()).unwrap();
                 Ok(())
-            })?;
+            },
+        )?;
+        let cancel = c.canceller();
+        let skipped = ActivityId::new_v4();
+        let _guard = c.prepare_activity(skipped)?;
+        cancel.cancel_activity(skipped)?;
+        assert!(
+            matches!(c.query_stream_with_activity("EVALUATE {0}", skipped),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::Interrupted)
+        );
         let id = ActivityId::new_v4();
+        let _guard = c.prepare_activity(id)?;
         let query = Query::new("EVALUATE {@n}").bind("n", Value::Integer(42));
         let rows = c
             .query_stream_with_activity(query, id)?
@@ -268,8 +298,8 @@ fn trace_deadlines_remote() -> xmla_rs::Result<()> {
             events.iter().map(|e| e.class).collect::<Vec<_>>(),
             [QueryBegin, QueryEnd]
         );
-        let cancel = c.canceller();
         let large = ActivityId::new_v4();
+        let _guard = c.prepare_activity(large)?;
         let mut stream = c.query_stream_with_activity(LARGE, large)?;
         assert!(matches!(
             stream.nth(1).transpose()?,
@@ -292,7 +322,8 @@ fn trace_deadlines_remote() -> xmla_rs::Result<()> {
         }
     }
     run?;
-    let trace = c.start_trace_until(&[QueryBegin], deadline())?;
+    let trace =
+        c.start_trace_cancellable_until(&[QueryBegin], deadline(), &TraceCancellation::default())?;
     let id = trace.id().to_owned();
     let result = trace.stop_until(Instant::now());
     if let Err(error) = cleanup.delete_trace_until(&id, deadline()) {

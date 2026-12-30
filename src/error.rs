@@ -52,6 +52,14 @@ pub enum Error {
     Protocol(String),
     /// Discard the measurement. The trace ended, timed out or is missing events.
     IncompleteTrace(&'static str),
+    /// The engine refused the trace Create. This call created no trace.
+    /// The original error, including all engine codes, is retained.
+    TraceCreateRefused(ServerError),
+    /// Trace startup was cancelled. Cleanup, if needed, runs on a worker.
+    TraceCancelled {
+        /// Keep this ID for reconciliation if Create may have been sent.
+        trace_id: Option<String>,
+    },
     /// The caller's trace management deadline elapsed. An in-flight command can
     /// still finish. This is not a subscription or query timeout.
     TraceDeadline {
@@ -87,6 +95,11 @@ impl fmt::Display for Error {
             Self::UntrustedHost(host) => write!(f, "refused to contact untrusted host {host:?}"),
             Self::Protocol(why) => write!(f, "unexpected reply: {why}"),
             Self::IncompleteTrace(why) => write!(f, "incomplete trace: {why}"),
+            Self::TraceCreateRefused(e) => write!(f, "trace Create refused: {e}"),
+            Self::TraceCancelled { trace_id: Some(_) } => {
+                f.write_str("trace startup cancelled; the trace may still exist")
+            }
+            Self::TraceCancelled { trace_id: None } => f.write_str("trace startup cancelled"),
             Self::TraceDeadline { trace_id: Some(_) } => {
                 f.write_str("trace deadline elapsed; the trace may still exist")
             }
@@ -100,6 +113,7 @@ impl std::error::Error for Error {
         match self {
             Self::Network { source, .. } | Self::Token(source) => Some(source.as_ref()),
             Self::Io(e) => e.source(),
+            Self::TraceCreateRefused(e) => Some(e),
             _ => None,
         }
     }
@@ -182,6 +196,19 @@ impl ServerError {
     /// can work a little later, but the engine may already have run part of it.
     pub fn is_throttled(&self) -> bool {
         self.has_code(THROTTLED)
+    }
+
+    pub(crate) fn create_refused(&self) -> bool {
+        // Positive evidence only: a generic XMLA failure (including a SOAP
+        // fault) can describe communication trouble or an interrupted command.
+        const E_ACCESSDENIED: u32 = 0x8007_0005;
+        self.completed.is_empty()
+            && self.primary().is_some()
+            && self
+                .messages
+                .iter()
+                .filter(|m| m.severity == Severity::Error)
+                .all(|m| m.code == Some(E_ACCESSDENIED))
     }
 
     fn has_code(&self, code: u32) -> bool {

@@ -248,15 +248,35 @@ let events = events?; // None means the wait stopped, not that the query did no 
 query that may have run, even with `repeat_queries`. A row limit bounds what
 you read, not how much work Power BI has already done. A cancelled query can
 lack its final events; don't treat a truncated run as a complete measurement.
-Trace deadlines don't cancel a query. For a query timer get `canceller()`
-before starting and use `cancel_activity(activity)` with a **fresh ID per
-query**. Power BI's Cancel targets the session. The driver skips a stale
-ID, and the next request waits for queued cancels. A cancel before dispatch
-is a no-op, so check the budget before starting too. Until the stream opens,
+Trace deadlines don't cancel a query. To make a query cancellable even before
+dispatch, reserve a **fresh ID per query** before giving it to a timer or
+checking your own cancellation flag:
+
+```rust
+let id = ActivityId::new_v4();
+let pending = connection.prepare_activity(id)?;
+let cancel = connection.canceller();
+// The timer can now call cancel.cancel_activity(id) from another thread.
+let rows = connection.query_stream_with_activity("EVALUATE {1}", id)?;
+drop(pending); // The stream is now registered.
+```
+
+Keep the guard through the call to `query_with_activity`,
+`query_stream_with_activity` or `query_arrow_stream_with_activity`. If the
+cancel wins registration, the query returns `Error::Io` with kind `Interrupted`
+without sending either Execute or Cancel. If registration wins, the same
+`cancel_activity(id)` targets the running request. One connection holds one
+reservation. Other IDs do not consume it. Dropping an unused guard releases
+the slot and forgets its cancellation. Without a guard an early cancel is
+still a no-op.
+
+Power BI's Cancel targets the session. The driver skips a stale ID, and
+the next request waits for queued cancels. Until the stream opens,
 Cancel may arrive before the query. The driver reports `ConnectionAborted`
 even if that Cancel was acknowledged. After this race or a lost Cancel reply,
-drop the stream, call `close()` and reconnect: other session requests are
-rejected. Otherwise drop the stream and reuse the session unless
+drop the stream, call `close()` and reconnect: only `close()` remains
+usable. Use a fresh connection for `delete_trace_until` too. Otherwise
+drop the stream and reuse the session unless
 `is_session_lost()` reports otherwise. With plain `cancel()`, disarm and
 join the timer before reuse: it targets whatever is running when called.
 
@@ -281,7 +301,38 @@ bounds the caller's wait, not in-flight server work, token renewal or cleanup.
   abandoned trace. A late Create can race an early check, so recheck after
   outstanding work settles. A late Delete may have already removed it.
 
-On other errors, keep the saved ID until you have confirmed cleanup.
+To interrupt startup without waiting for the deadline, clone a
+`xmla_rs::trace::TraceCancellation` for the cancelling thread. Call
+`signal.cancel()` there. The signal stays set; use a fresh one for each run.
+
+```rust
+let cancel = xmla_rs::trace::TraceCancellation::default();
+let signal = cancel.clone(); // Give this to the cancelling thread.
+let trace = connection.start_trace_with_id_cancellable_until(
+    &classes, deadline, &cancel, save_id,
+)?;
+```
+
+Without an ID callback use `start_trace_cancellable_until(&classes, deadline,
+&cancel)`. Both check the signal during discovery, before Create and while
+waiting for the Subscribe schema. The caller polls at most 10 ms apart while
+waiting. A completed start can win the race: stop any returned trace. Calling
+`cancel()` after startup does not stop the trace or cancel a query.
+
+- `Error::TraceCancelled { trace_id: None }`: no Create can follow, even
+  if a blocked `save_id` finishes later.
+- `Error::TraceCancelled { trace_id: Some(id) }`: Create may have been sent.
+  Cleanup runs on a worker. Reconcile the ID as for a deadline above.
+- `Error::TraceCreateRefused(engine)`: Create was refused and there is no
+  trace from this attempt. Discard its ownership record. Inspect
+  `engine.primary()` or `engine.messages` for the original codes. This
+  applies to all start methods, not just the cancellable ones.
+
+The driver recognizes an explicit XMLA access denial (`0x80070005`) on
+Create, not message text. It does not infer refusal from arbitrary engine
+errors, throttling, a lost or incomplete reply, or a Subscribe error. Create
+is never retried after an attempt that may have run. On other errors keep the
+saved ID until you have confirmed cleanup.
 
 Both Desktop and the service returned query boundaries, DAX plans and
 metrics. On a Direct Lake model the service also returned VertiPaq begin,

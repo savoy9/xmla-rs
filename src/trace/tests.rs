@@ -37,6 +37,8 @@ fn row(class: EventClass, activity: &str, extra: &str) -> String {
 #[derive(Clone, Default)]
 struct Recording {
     subscription: String,
+    create_reply: Option<&'static str>,
+    lose_create_reply: bool,
     commands: Arc<Mutex<Vec<String>>>,
     stalled: Arc<(Mutex<bool>, Condvar)>,
     block: Option<&'static str>,
@@ -105,6 +107,15 @@ impl Transport for Replay {
             discover_reply("xmlDocument", &self.0.metadata)
         } else if request.envelope.contains("<Subscribe ") {
             self.0.subscription.as_bytes().to_vec()
+        } else if request.envelope.contains("<Create ") {
+            if std::mem::take(&mut self.0.lose_create_reply) {
+                return Err(Error::Network {
+                    step: "Create",
+                    may_have_run: true,
+                    source: Box::new(ureq::Error::Io(std::io::ErrorKind::ConnectionReset.into())),
+                });
+            }
+            self.0.create_reply.unwrap_or(OK).as_bytes().to_vec()
         } else {
             OK.as_bytes().to_vec()
         };
@@ -159,7 +170,7 @@ impl Recording {
         let end = Instant::now() + Duration::from_secs(3);
         while Arc::strong_count(&self.commands) != 1 {
             assert!(Instant::now() < end, "worker still running");
-            thread::sleep(Duration::from_millis(1));
+            thread::yield_now();
         }
     }
 }
@@ -194,6 +205,7 @@ fn replay_with_id(
                 Arc::new(recording.clone()),
                 Retrier::new(&context.options),
                 &context,
+                None,
             ),
             "s<1",
             classes,
@@ -203,6 +215,211 @@ fn replay_with_id(
         ),
         recording,
     )
+}
+
+#[test]
+fn cancellation_during_discovery_create_and_subscribe_preserves_ownership() {
+    for stage in ["DISCOVER_TRACE_EVENT_CATEGORIES", "<Create ", "<Subscribe "] {
+        let recording = Recording {
+            // Subscribe sends successfully but stalls reading its schema.
+            block: (stage != "<Subscribe ").then_some(stage),
+            ..Default::default()
+        };
+        let cancel = TraceCancellation::default();
+        let (tx, rx) = mpsc::channel();
+        let mut connection = recording.connect();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let result = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                connection.start_trace_with_id_cancellable_until(
+                    &[QueryBegin],
+                    deadline,
+                    &cancel,
+                    move |id| {
+                        tx.send(id.to_owned()).unwrap();
+                        Ok(())
+                    },
+                )
+            });
+            while !recording
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains(stage))
+            {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            cancel.cancel();
+            worker.join().unwrap()
+        });
+        let Err(Error::TraceCancelled { trace_id }) = result else {
+            panic!("expected cancelled startup")
+        };
+        let created = stage != "DISCOVER_TRACE_EVENT_CATEGORIES";
+        assert_eq!(trace_id.is_some(), created);
+        assert_eq!(trace_id, rx.try_recv().ok());
+        drop(connection);
+        recording.release_and_wait();
+        let commands = recording.commands.lock().unwrap();
+        assert_eq!(commands.iter().any(|c| c.contains("<Create ")), created);
+        assert_eq!(
+            commands.iter().any(|c| c.contains("<Subscribe ")),
+            stage == "<Subscribe "
+        );
+        assert_eq!(
+            commands.iter().filter(|c| c.contains("<Delete ")).count(),
+            usize::from(created)
+        );
+    }
+}
+
+#[test]
+fn cancelling_before_create_never_sends_it() {
+    let recording = Recording::default();
+    let cancel = TraceCancellation::default();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let signal = cancel.clone();
+    let result = recording.connect().start_trace_with_id_cancellable_until(
+        &[QueryBegin],
+        deadline,
+        &cancel,
+        move |_| {
+            signal.cancel();
+            Ok(())
+        },
+    );
+    assert!(matches!(
+        result,
+        Err(Error::TraceCancelled { trace_id: None })
+    ));
+    assert!(matches!(
+        recording
+            .connect()
+            .start_trace_cancellable_until(&[QueryBegin], deadline, &cancel),
+        Err(Error::TraceCancelled { trace_id: None })
+    ));
+    recording.release_and_wait();
+    assert_eq!(recording.commands.lock().unwrap().len(), 3);
+}
+
+#[test]
+fn only_a_definite_create_refusal_disarms_cleanup() {
+    const DENIED: &str = "<Envelope><Body><Fault><faultcode>XMLAnalysisError.0x80070005</faultcode>\
+        <faultstring>denied</faultstring></Fault></Body></Envelope>";
+    const BUSY: &str = "<Envelope><Body><Fault><faultcode>XMLAnalysisError.0xC1010029</faultcode>\
+        <faultstring>busy</faultstring></Fault></Body></Envelope>";
+    for body in [DENIED, BUSY, FAULT, "<Envelope><Body>", OK] {
+        let recording = Recording {
+            create_reply: Some(body),
+            subscription: DENIED.into(),
+            ..Default::default()
+        };
+        let result = recording
+            .connect()
+            .start_trace_until(&[QueryBegin], Instant::now() + Duration::from_secs(3));
+        match (body, result) {
+            (DENIED, Err(Error::TraceCreateRefused(e))) | (OK, Err(Error::Server(e))) => {
+                let message = e.primary().unwrap();
+                assert_eq!(message.code, Some(0x8007_0005));
+                assert_eq!(message.text, "denied");
+            }
+            (BUSY, Err(Error::Server(e))) if e.is_throttled() => {}
+            (FAULT, Err(Error::Server(e))) if e.primary().unwrap().code.is_none() => {}
+            ("<Envelope><Body>", Err(Error::Protocol(_))) => {}
+            _ => panic!("wrong startup outcome"),
+        }
+        recording.release_and_wait();
+        let commands = recording.commands.lock().unwrap();
+        assert_eq!(
+            commands.iter().filter(|c| c.contains("<Create ")).count(),
+            1
+        );
+        assert_eq!(
+            commands.iter().any(|c| c.contains("<Delete ")),
+            body != DENIED
+        );
+    }
+    // A lost reply followed by a refusal must never turn into a definite
+    // rejection. In particular, do not issue the second Create.
+    let recording = Recording {
+        create_reply: Some(DENIED),
+        lose_create_reply: true,
+        ..Default::default()
+    };
+    let result = recording.connect().start_trace(&[QueryBegin]);
+    assert!(matches!(
+        result,
+        Err(Error::Network {
+            may_have_run: true,
+            ..
+        })
+    ));
+    let commands = recording.commands.lock().unwrap();
+    assert_eq!(
+        commands.iter().filter(|c| c.contains("<Create ")).count(),
+        1
+    );
+    assert!(commands.last().unwrap().contains("<Delete "));
+}
+
+#[test]
+fn queued_session_cancel_does_not_hold_cancelled_work() {
+    let recording = Recording {
+        block: Some("<Cancel "),
+        ..Default::default()
+    };
+    let mut connection = recording.connect();
+    let cancel = connection.canceller();
+    let session = cancel.clone();
+    let worker = thread::spawn(move || session.cancel());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while recording.commands.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline);
+        thread::yield_now();
+    }
+    let signal = TraceCancellation::default();
+    let (tx, rx) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        let start = scope.spawn(|| {
+            connection.start_trace_with_id_cancellable_until(
+                &[QueryBegin],
+                deadline,
+                &signal,
+                move |_| {
+                    drop(tx);
+                    panic!("cancelled before discovery")
+                },
+            )
+        });
+        while Arc::strong_count(&signal.0) == 1 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        signal.cancel();
+        assert!(matches!(
+            start.join().unwrap(),
+            Err(Error::TraceCancelled { trace_id: None })
+        ));
+    });
+    // The worker must release the captured callback before the session Cancel returns.
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(1)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    ));
+    let id = ActivityId::new_v4();
+    let _pending = connection.prepare_activity(id).unwrap();
+    cancel.cancel_activity(id).unwrap();
+    assert!(
+        matches!(connection.query_with_activity("q", id), Err(Error::Io(e))
+        if e.kind() == std::io::ErrorKind::Interrupted)
+    );
+    drop(connection);
+    drop(cancel);
+    recording.release_and_wait();
+    worker.join().unwrap().unwrap();
+    assert_eq!(recording.commands.lock().unwrap().len(), 2);
 }
 
 #[test]

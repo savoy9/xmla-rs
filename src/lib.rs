@@ -75,7 +75,7 @@ mod desktop;
 
 #[cfg(feature = "arrow")]
 pub use arrow::{ArrowEvent, ArrowResult, ArrowRowset, ArrowStream};
-pub use connection::{Canceller, Connection, DiscoverRequest};
+pub use connection::{Canceller, Connection, DiscoverRequest, PendingActivity};
 #[cfg(windows)]
 pub use desktop::{DesktopInstance, find_desktop_instances};
 pub use error::{Error, Location, Result, ServerError, ServerMessage, Severity};
