@@ -2,16 +2,23 @@ name: Publish to crates.io
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (vX.Y.Z) on main
+        type: string
+        required: true
 
 permissions:
   contents: read
   actions: read
 
-concurrency: crates-io-${{ github.ref }}
+concurrency: crates-io-${{ inputs.tag }}
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.guard.outputs.commit }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -20,23 +27,28 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - &guard
+        id: guard
         name: Verify tag, package, main CI and environment protection
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REPOSITORY" == savoy9/xmla-rs && "$GITHUB_REF_TYPE" == tag ]]
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_REPOSITORY" == savoy9/xmla-rs && "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          commit=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          git merge-base --is-ancestor "$commit" origin/main
+          git checkout --detach "$commit"
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
-          [[ "$GITHUB_REF_NAME" == "v$version" ]]
-          [[ "$(git rev-parse 'HEAD^{commit}')" == "$GITHUB_SHA" ]]
-          [[ "$(git rev-parse "$GITHUB_REF^{commit}")" == "$GITHUB_SHA" ]]
-          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          [[ "$TAG" == "v$version" ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Release $TAG at $commit" >> "$GITHUB_STEP_SUMMARY"
 
           repo="repos/$GITHUB_REPOSITORY"
-          gh api "$repo/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$GITHUB_SHA&per_page=1" |
-            jq -e --arg sha "$GITHUB_SHA" '.workflow_runs[0] |
+          gh api "$repo/actions/workflows/ci.yml/runs?event=push&branch=main&head_sha=$commit&per_page=1" |
+            jq -e --arg sha "$commit" '.workflow_runs[0] |
               .head_sha == $sha and .head_branch == "main" and .event == "push" and
               .status == "completed" and .conclusion == "success"'
 
@@ -47,7 +59,7 @@ jobs:
             any(.protection_rules[]; .type == "required_reviewers" and
               [.reviewers[] | [.type, .reviewer.login]] == [["User", "savoy9"]])'
           gh api "$policy/deployment-branch-policies" | jq -e '
-            .total_count == 1 and .branch_policies[0].type == "tag" and .branch_policies[0].name == "v*"'
+            .total_count == 1 and .branch_policies[0].type == "branch" and .branch_policies[0].name == "main"'
       - run: cargo publish --dry-run --locked --all-features --registry crates-io
 
   publish:
@@ -61,6 +73,11 @@ jobs:
     steps:
       - *checkout
       - *guard
+      - name: Reject a tag moved since verification
+        env:
+          EXPECTED: ${{ needs.verify.outputs.commit }}
+          ACTUAL: ${{ steps.guard.outputs.commit }}
+        run: '[[ -n "$EXPECTED" && "$EXPECTED" == "$ACTUAL" ]]'
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - run: cargo publish --locked --registry crates-io --no-verify

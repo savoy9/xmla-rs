@@ -49,7 +49,8 @@ existing crate. Sign in to crates.io with GitHub and verify your email.
 1. In GitHub **Settings → Environments**, create `crates-io`. Require
    `savoy9` as the only reviewer. Allow self-review for a solo maintainer,
    disable administrator bypass, and select **Selected branches and tags**
-   with only the **tag** rule `v*`. Add no secrets. Protect `v*` tags
+   with only the **branch** rule `main` and no tags. That keeps the workflow
+   definition on protected `main`. Add no secrets. Protect `v*` tags
    against updates and deletion with an active tag ruleset.
 2. In the crate's **Settings → Trusted Publishing → Add → GitHub**, enter
    owner `savoy9`, repository `xmla-rs`, workflow filename `publish.yml`
@@ -60,7 +61,7 @@ existing crate. Sign in to crates.io with GitHub and verify your email.
 Merge the version bump (manifest, lockfile and README), wait for **CI** on
 that `main` commit and tag it `vX.Y.Z` matching `Cargo.toml`. Pushing a tag
 does not publish. From this repository, run
-`gh workflow run publish.yml --ref vX.Y.Z` with the actual tag. Review the
+`gh workflow run publish.yml --ref main -f tag=vX.Y.Z` with the actual tag. Review the
 commit and dry run before approving the `crates-io` deployment. The job
 rechecks the tag, version, CI and protection rules before requesting a
 temporary credential. Check crates.io and docs.rs after upload.

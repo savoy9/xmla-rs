@@ -63,7 +63,6 @@ jobs:
           grep -q 'id="method.desktop"' target/doc/xmla_rs/struct.Connection.html
           test -f target/doc/xmla_rs/struct.ArrowRowset.html
       - name: Build the packaged crate on the minimum Rust version
-        if: runner.os == 'Linux'
         run: |
           rustup toolchain install 1.89.0 --profile minimal
           cargo +1.89.0 publish --dry-run --locked --all-features --registry crates-io
