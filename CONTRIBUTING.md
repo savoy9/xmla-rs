@@ -22,8 +22,10 @@ cargo doc --locked --no-deps --features arrow
 ```
 
 These commands need no Power BI account, running model or .NET installation.
-CI treats warnings as errors and tests on Windows and Linux. For changes to
-the binary reader, also run the longer offline mutation test:
+CI treats warnings as errors and tests on Windows and Linux. It also builds
+the packaged crate on the minimum Rust version without uploading it. See
+[the release guide](docs/releases.md) for the archive checks and owner steps.
+For changes to the binary reader, also run the longer offline mutation test:
 
 ```sh
 cargo test --release --lib sx_mutations -- --ignored
