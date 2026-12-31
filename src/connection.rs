@@ -52,10 +52,10 @@ impl Connection {
         service::connect(workspace, model, Arc::new(tokens), options)
     }
 
-    /// Connects to a local Power BI Desktop as the current Windows user.
+    /// Connects to a local Power BI Desktop as the current user (Windows only).
     ///
     /// [`find_desktop_instances`](crate::find_desktop_instances) finds the port.
-    #[cfg(windows)]
+    #[cfg(any(windows, doc))]
     pub fn desktop(port: u16, options: &ConnectOptions) -> Result<Self> {
         options.view_as.validate()?;
         if options.view_as.user.is_some() && options.view_as.roles.is_none() {

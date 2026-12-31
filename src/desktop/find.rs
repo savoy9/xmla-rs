@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// A running copy of Power BI Desktop.
+/// A running copy of Power BI Desktop (Windows only).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DesktopInstance {
@@ -19,7 +19,7 @@ pub struct DesktopInstance {
     pub workspace: PathBuf,
 }
 
-/// Finds the current user's running copies of Power BI Desktop, newest first.
+/// Finds the current user's running copies of Power BI Desktop, newest first (Windows only).
 ///
 /// It reads the port files Desktop leaves in the user's profile and skips those of copies that
 /// have closed.

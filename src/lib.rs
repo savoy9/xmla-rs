@@ -10,8 +10,8 @@
 //!
 //! # Connect and query
 //!
-//! Open a [`Connection`] for one model. On Windows, `find_desktop_instances`
-//! lists local engines for `Connection::desktop`, which uses your Windows identity.
+//! Open a [`Connection`] for one model. On Windows, [`find_desktop_instances`]
+//! lists local engines for [`Connection::desktop`], which uses your Windows identity.
 //! For the service, pass [`Connection::service`] the workspace's XMLA address,
 //! the model name and a [`TokenSource`] for `https://analysis.windows.net/powerbi/api`.
 //! See the [quickstarts](https://github.com/savoy9/xmla-rs#install) for runnable
@@ -70,13 +70,13 @@ mod value;
 mod view_as;
 mod xpress;
 
-#[cfg(windows)]
+#[cfg(any(windows, doc))]
 mod desktop;
 
 #[cfg(feature = "arrow")]
 pub use arrow::{ArrowEvent, ArrowResult, ArrowRowset, ArrowStream};
 pub use connection::{Canceller, Connection, DiscoverRequest, PendingActivity};
-#[cfg(windows)]
+#[cfg(any(windows, doc))]
 pub use desktop::{DesktopInstance, find_desktop_instances};
 pub use error::{Error, Location, Result, ServerError, ServerMessage, Severity};
 pub use options::{ConnectOptions, Encoding};

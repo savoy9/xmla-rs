@@ -56,3 +56,13 @@ jobs:
       - run: ${{ env.BUILD_TOOL }} +stable doc --locked --no-deps --features arrow
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: Check the docs.rs build includes Desktop and Arrow
+        if: runner.os == 'Linux'
+        run: |
+          test -f target/doc/xmla_rs/fn.find_desktop_instances.html
+          grep -q 'id="method.desktop"' target/doc/xmla_rs/struct.Connection.html
+          test -f target/doc/xmla_rs/struct.ArrowRowset.html
+      - name: Build the packaged crate on the minimum Rust version
+        run: |
+          rustup toolchain install 1.89.0 --profile minimal
+          cargo +1.89.0 publish --dry-run --locked --all-features --registry crates-io

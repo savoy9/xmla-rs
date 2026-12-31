@@ -1,11 +1,10 @@
 # xmla-rs
 
-xmla-rs is a Rust driver for Power BI semantic models. You can run the same
-DAX queries against a local model in Power BI Desktop on Windows and a
-published model in the Power BI service, without installing .NET or a
-Microsoft client library.
+xmla-rs is a Rust XMLA driver for Power BI semantic models.
 
-Stream each result table as typed rows or [Apache Arrow batches](#apache-arrow-batches)
+Run the same DAX against Power BI Desktop on Windows and the Power BI
+service without installing .NET or a Microsoft client library. Stream each
+`EVALUATE` result as typed rows or [Apache Arrow batches](https://github.com/savoy9/xmla-rs#apache-arrow-batches)
 without buffering the whole reply. You can also list tables and measures
 and trace how the engine runs a query.
 
@@ -18,20 +17,23 @@ and trace how the engine runs a query.
   [Daxwright](https://github.com/savoy9/daxwright).
 
 **Alpha.** The API can change in any release. Microsoft doesn't support this
-driver. Service connections rely on [undocumented discovery calls](docs/adr/0003-isolate-undocumented-endpoint-resolution.md)
+driver. Service connections rely on [undocumented discovery calls](https://github.com/savoy9/xmla-rs/blob/main/docs/adr/0003-isolate-undocumented-endpoint-resolution.md)
 that can change without notice. We've tested the service only as a workspace
 admin. Remote Analysis Services, MDX and model editing are out of scope.
 
 ## Install
 
-Use current stable Rust and Cargo. The crate isn't on crates.io. Start a
-binary project and pin the Git tag:
+Use Rust 1.89 or newer. Once version 0.10.1 is available on
+[crates.io](https://crates.io/crates/xmla-rs), start a binary project:
 
 ```sh
 cargo new xmla-quickstart
 cd xmla-quickstart
-cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.10.0
+cargo add xmla-rs@0.10.1
 ```
+
+Before the first upload, use `cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.10.0`
+instead. That tag has the same API.
 
 Choose **one** example and replace `src/main.rs` with it. Both ask the
 engine for a constant, without reading any model data. `cargo run` should
@@ -133,14 +135,16 @@ Calls are synchronous: the calling thread waits for the reply. Use one
 connection per query if you run queries in parallel. In async code, run
 driver calls on a separate thread.
 
-- [Stream results, read metadata and handle retries](docs/driver.md).
-- [View As](docs/driver.md#view-as): Desktop simulates a user name, not role membership.
-- [Trace a query](docs/driver.md#engine-traces): a crash can leave a server trace behind.
-- [Clear the cache](docs/driver.md#clearing-the-cache): this affects **everyone using the model**.
+- [Stream results, read metadata and handle retries](https://github.com/savoy9/xmla-rs/blob/main/docs/driver.md).
+- [View As](https://github.com/savoy9/xmla-rs/blob/main/docs/driver.md#view-as): Desktop simulates a user name, not role membership.
+- [Trace a query](https://github.com/savoy9/xmla-rs/blob/main/docs/driver.md#engine-traces): a crash can leave a server trace behind.
+- [Clear the cache](https://github.com/savoy9/xmla-rs/blob/main/docs/driver.md#clearing-the-cache): this affects **everyone using the model**.
 
-For the API reference, run `cargo doc --open` in the example project and
-select `xmla_rs`. The repository also has a [command-line example](examples/xmla.rs)
-and a [guide to building, testing and contributing](CONTRIBUTING.md).
+The [API reference](https://docs.rs/xmla-rs) includes the Windows-only Desktop
+APIs and the optional `arrow` feature. To build the reference locally,
+run `cargo doc --open` in the example project and select
+`xmla_rs`. The repository also has a [command-line example](https://github.com/savoy9/xmla-rs/blob/main/examples/xmla.rs)
+and a [guide to building, testing and contributing](https://github.com/savoy9/xmla-rs/blob/main/CONTRIBUTING.md).
 
 ## Query parameters
 
@@ -156,20 +160,21 @@ let result = connection.query(query)?;
 ```
 
 The same bindings work with streaming, Arrow and activity-tagged queries.
-See [parameter types and limits](docs/query-parameters.md) for currency,
+See [parameter types and limits](https://github.com/savoy9/xmla-rs/blob/main/docs/query-parameters.md) for currency,
 date/time, blanks and how Power BI matches names.
 
 ## Apache Arrow batches
 
-To read query results as Apache Arrow batches, enable the `arrow` feature:
+To read query results as Apache Arrow batches, add `--features arrow` to
+the install command. For crates.io:
 
 ```sh
-cargo add xmla-rs --git https://github.com/savoy9/xmla-rs.git --tag v0.10.0 --features arrow
+cargo add xmla-rs@0.10.1 --features arrow
 ```
 
 `connection.query_arrow(dax)?` returns one `ArrowRowset` per `EVALUATE`,
 each with a `schema` and a vector of `arrow_array::RecordBatch` values in
-`batches`. For large results, [stream batches](docs/driver.md#arrow-batches)
+`batches`. For large results, [stream batches](https://github.com/savoy9/xmla-rs/blob/main/docs/driver.md#arrow-batches)
 with `connection.query_arrow_stream(dax)?`. Wait for `ArrowEvent::RowsetEnd`
 before treating a set as complete: an error can follow good batches.
 
@@ -190,4 +195,4 @@ and builds without `arrow` don't depend on Arrow crates.
 
 ## License
 
-[MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES.md) for adapted code.
+[MIT](https://github.com/savoy9/xmla-rs/blob/main/LICENSE). See [third-party notices](https://github.com/savoy9/xmla-rs/blob/main/THIRD-PARTY-NOTICES.md) for adapted code.
